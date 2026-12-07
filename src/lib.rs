@@ -1,0 +1,41 @@
+//! kernel-net: Ethernet, ARP, IPv4, UDP/TCP, sockets and netlink.
+//!
+//! Layering: `kernel` composes this crate; `kernel-net` depends only on
+//! `kernel-abi` and `kernel-core`. No `unsafe` is allowed here.
+//!
+//! Implemented today:
+//! - address parsing/formatting ([`addr`]);
+//! - the RFC 1071 checksum ([`checksum`]);
+//! - Ethernet/ARP/IPv4/UDP/TCP headers and parsers ([`ethernet`], [`arp`],
+//!   [`ipv4`], [`udp`], [`tcp`]);
+//! - an ARP cache with expiry, a TCP state machine and a socket descriptor
+//!   table ([`arp`], [`tcp`], [`socket`]);
+//! - the netdevice trait, a loopback device and netlink headers ([`netdev`],
+//!   [`loopback`], [`netlink`]).
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod addr;
+pub mod arp;
+pub mod checksum;
+pub mod ethernet;
+pub mod ipv4;
+pub mod loopback;
+pub mod netdev;
+pub mod netlink;
+pub mod socket;
+pub mod tcp;
+pub mod udp;
+
+pub use addr::{Ipv4Addr, MacAddr};
+pub use arp::{ArpCache, ArpOperation, ArpPacket};
+pub use ethernet::{ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader};
+pub use ipv4::{IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, Ipv4Header};
+pub use loopback::LoopbackDevice;
+pub use netdev::{NetDevice, NetdevFlags};
+pub use netlink::{NlMsgFlags, NlMsgHeader};
+pub use socket::{AddressFamily, Socket, SocketAddr, SocketTable, SocketType};
+pub use tcp::{TcpConnection, TcpEvent, TcpHeader, TcpState};
+pub use udp::UdpHeader;
