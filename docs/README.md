@@ -1,19 +1,20 @@
 # kernel-net — documentación
 
-Esta carpeta documenta `kernel-net`, el conjunto de módulos de red del kernel
-que no dependen de hardware: direcciones, checksum, cabeceras Ethernet/ARP/
-IPv4/UDP/TCP, caché ARP, máquina de estados TCP, tabla de sockets, trait de
-netdevice, loopback y cabeceras netlink. El índice no repite el diseño de
-`tecnica.md` ni el árbol de `estructura.md`; sirve para localizar el módulo, la
-sección y la prueba de cada cambio.
+Esta carpeta documenta `kernel-net`, la pila IPv4 y los módulos de red del
+kernel: direcciones, checksum, cabeceras Ethernet/ARP/IPv4/UDP/TCP, caché ARP,
+máquina de estados TCP, `NetStack<D>`, tabla de sockets, trait de netdevice,
+loopback y cabeceras netlink. El índice no repite el diseño de `tecnica.md` ni
+el árbol de `estructura.md`; sirve para localizar el módulo, la sección y la
+prueba de cada cambio.
 
 ## Qué es esta carpeta y cómo usarla
 
 `docs/` separa tres responsabilidades:
 
-- `tecnica.md`: arquitectura por capas, formatos, errores y limitaciones.
+- `tecnica.md`: arquitectura por capas, formatos, API de la pila, TCP y
+  limitaciones.
 - `estructura.md`: organización de `src/`, mapa de módulos, dónde añadir
-  protocolos o sockets y qué no debe entrar.
+  protocolos, sockets o tests y qué no debe entrar.
 - `README.md` (este archivo): portal de navegación y mapa por tareas.
 
 Rutas de lectura recomendadas:
@@ -21,10 +22,10 @@ Rutas de lectura recomendadas:
 | Perfil | Orden |
 |---|---|
 | Consumir la API desde `kernel` | `../README.md` → `tecnica.md` §1-§2 → módulo concreto |
-| Añadir un protocolo | `estructura.md` §4 «Un protocolo nuevo» → `tecnica.md` §5-§7 |
-| Añadir un socket | `estructura.md` §4 «Un socket de transporte» → `tecnica.md` §8 |
-| Integrar un driver de red | `estructura.md` §4 «Un `NetDevice` nuevo» → `tecnica.md` §8 |
-| Revisar límites | `tecnica.md` §11-§12 → `estructura.md` «Qué no debe entrar» |
+| Añadir un protocolo | `estructura.md` §4 «Un protocolo nuevo» → `tecnica.md` §5-§8 |
+| Trabajar en UDP o TCP | `tecnica.md` §8 «Pila IPv4» → `../src/stack.rs`/`../src/stack/tcp.rs` |
+| Integrar un driver de red | `estructura.md` §4 «Un `NetDevice` nuevo» → `tecnica.md` §9 |
+| Revisar límites | `tecnica.md` §12 → `estructura.md` «Qué no debe entrar» |
 
 Convenciones: documentación en español; identificadores y comentarios técnicos
 en inglés; `#![forbid(unsafe_code)]`; sin crates externos ni estado global
@@ -35,7 +36,7 @@ mutable.
 | Documento | Propósito | Contenido | Cuándo usarlo | Secciones clave |
 |---|---|---|---|---|
 | [`../README.md`](../README.md) | Resumen del crate | Propósito, capa, interfaz pública, estado, comandos y próximos pasos | Primera consulta o para ver la API exportada | Interfaz pública, Estado, Cómo probar |
-| [`tecnica.md`](tecnica.md) | Diseño técnico | Arquitectura, direcciones, checksum, Ethernet/ARP, IPv4, UDP/TCP, sockets, netdevice/loopback, netlink, tests y límites | Antes de implementar o revisar un protocolo | §3 Direcciones, §4 Checksum, §5 Ethernet/ARP, §6 IPv4, §7 UDP/TCP, §8 Sockets/netdevice, §9 netlink, §10 Tests, §11 Limitaciones, §12 Dependencias |
+| [`tecnica.md`](tecnica.md) | Diseño técnico | Arquitectura, direcciones, checksum, Ethernet/ARP, IPv4/ICMP, UDP/TCP, pila, sockets/netdevice, netlink, tests y límites | Antes de implementar o revisar un protocolo o la pila | §3 Direcciones, §4 Checksum, §5 Ethernet/ARP, §6 IPv4/ICMP, §7 UDP/TCP, §8 Pila IPv4, §9 Sockets/netdevice, §10 netlink, §11 Tests, §12 Limitaciones |
 | [`estructura.md`](estructura.md) | Organización del crate | Árbol, responsabilidad por archivo, mapa de módulos, dónde añadir código, tests y qué no debe entrar | Antes de añadir un módulo o un test | Árbol, Mapa de módulos, Dónde añadir código nuevo, Qué no debe entrar, Límites y convenciones |
 | `README.md` | Portal de navegación | Inventario, tareas, módulos, contratos, tests y deuda | Para orientarse rápido | Este documento |
 
@@ -47,21 +48,20 @@ Referencias primarias fuera de `docs/`:
 
 | Quiero... | Documento y sección | Código | Verificación |
 |---|---|---|---|
-| Añadir un protocolo (ICMP, IGMP, ...) | `estructura.md` «Un protocolo nuevo» | `../src/ipv4.rs` (constantes y despacho futuro); módulo nuevo `src/<protocolo>.rs` | Tests del módulo; `cargo test -p kernel-net --offline` |
-| Implementar checksum UDP/TCP con pseudo-cabecera | `tecnica.md` §4 y §7 | `../src/checksum.rs` (`carry_fold`), `../src/udp.rs`, `../src/tcp.rs` | `checksum::tests`, `udp::tests`, `tcp::tests` |
+| Añadir un protocolo (IGMP, ...) | `estructura.md` «Un protocolo nuevo» | `../src/ipv4.rs` (constantes y despacho); módulo nuevo `src/<protocolo>.rs` | Tests del módulo y de la pila; `cargo test -p kernel-net` |
+| Cambiar checksum UDP/TCP | `tecnica.md` §4 y §7 | `../src/checksum.rs`, `../src/udp.rs`, `../src/stack.rs`, `../src/stack/tcp.rs` | `checksum::tests`, `udp::tests`, `tests/tcp_stack.rs` |
 | Parsear una cabecera IPv4 | `tecnica.md` §6 | `../src/ipv4.rs` (`Ipv4Header::parse`, `verify_header_checksum`) | `ipv4::tests` |
-| Detectar o reensamblar fragmentos | `tecnica.md` §6 | `../src/ipv4.rs` (`is_fragment`); no hay reensamblado | `ipv4::tests` |
-| Implementar un socket UDP o TCP | `estructura.md` «Un socket de transporte» | `../src/socket.rs` (`Socket`, `SocketTable`) | `socket::tests`; sin integración con la pila todavía |
-| Conectar loopback con IPv4/ICMP | `tecnica.md` §8 | `../src/loopback.rs`, `../src/netdev.rs` | `loopback::tests`; pendiente de pipeline |
-| Añadir un `NetDevice` real | `estructura.md` «Un `NetDevice` nuevo» | `../src/netdev.rs` (`NetDevice`); el transporte va en `kernel-drivers` y el driver se compone en `kernel` | `netdev::tests`; sin virtio-net actual |
-| Integrar virtio-net | `tecnica.md` §8 y §11 | No existe hoy: el trait está en `../src/netdev.rs`; `kernel-drivers` aporta el transporte y `kernel` compone el `NetDevice` | Sin test ni smoke de red actual |
+| Detectar o reensamblar fragmentos | `tecnica.md` §6 | `../src/ipv4.rs` (`is_fragment`); la pila descarta fragmentos | `ipv4::tests`, `tests/stack_ipv4.rs` |
+| Implementar o cambiar ARP | `tecnica.md` §5 y §8 | `../src/arp.rs`, `../src/stack.rs` (`arp_resolve`, `send_arp_request`) | `arp::tests`, `tests/stack.rs` |
+| Entender `NetStack` o `poll` | `tecnica.md` §8 | `../src/stack.rs` (`NetStack`, `NetConfig`, `poll`) | `tests/stack.rs`, `tests/stack_ipv4.rs` |
+| Trabajar en el cliente TCP | `tecnica.md` §7 y §8 | `../src/tcp.rs`, `../src/stack/tcp.rs` | `tcp::tests`, `tests/tcp_stack.rs` |
+| Añadir o cambiar UDP | `tecnica.md` §7 y §8 | `../src/udp.rs`, `../src/stack.rs` (`udp_*`) | `udp::tests`, `tests/stack.rs` |
+| Integrar un `NetDevice` real | `estructura.md` «Un `NetDevice` nuevo» | `../src/netdev.rs` (`NetDevice`); el driver se compone en `kernel` | `netdev::tests`; smokes `net`/`tcp` |
 | Añadir una familia netlink | `estructura.md` «Una familia netlink» | `../src/netlink.rs` | `netlink::tests` |
-| Añadir flags de interfaz | `tecnica.md` §8 | `../src/netdev.rs` (`NetdevFlags`) | `netdev::tests` |
+| Añadir flags de interfaz | `tecnica.md` §9 | `../src/netdev.rs` (`NetdevFlags`) | `netdev::tests` |
 | Parsear IPv4 o MAC | `tecnica.md` §3 | `../src/addr.rs` (`Ipv4Addr`, `MacAddr`) | `addr::tests` |
 | Entender la máquina de estados TCP | `tecnica.md` §7 | `../src/tcp.rs` (`TcpState`, `TcpEvent`, `TcpConnection`) | `tcp::tests` |
-| Ajustar la caché ARP | `tecnica.md` §5 | `../src/arp.rs` (`ArpCache`) | `arp::tests` |
 | Añadir fuzzing de parsers | `estructura.md` «Dónde van los tests» | Parsers de `../src/arp.rs`, `ipv4.rs`, `tcp.rs` | Infraestructura del workspace; no hay fuzz local todavía |
-| Revisar límites de dependencia | `tecnica.md` §12; `estructura.md` «Qué no debe entrar» | `../Cargo.toml`, `../src/lib.rs` | `cargo check -p kernel-net --offline` |
 
 ## Mapa de módulos
 
@@ -74,12 +74,15 @@ Referencias primarias fuera de `docs/`:
 | `ipv4` | [`ipv4.rs`](../src/ipv4.rs) | Cabecera IPv4, longitudes, checksum y detección de fragmentos | `Ipv4Header`, `IPPROTO_ICMP`, `IPPROTO_TCP`, `IPPROTO_UDP` | 6 |
 | `udp` | [`udp.rs`](../src/udp.rs) | Cabecera UDP de 8 bytes y validación de longitudes | `UdpHeader` | 3 |
 | `tcp` | [`tcp.rs`](../src/tcp.rs) | Cabecera TCP, estados/eventos y contenedor de conexión | `TcpHeader`, `TcpState`, `TcpEvent`, `TcpConnection` | 8 |
+| `stack` | [`stack.rs`](../src/stack.rs) | Pila IPv4 sobre `NetDevice`: ARP, ICMP echo reply, UDP, TCP cliente y bucle de `poll` | `NetStack`, `NetConfig`, `udp_*`, `tcp_*`, constantes de cola y MSS | 34 (integración) |
+| `stack/tcp` | [`stack/tcp.rs`](../src/stack/tcp.rs) | Estado por puerto TCP, demultiplexado, handshake, datos, FIN/RST y checksum | `TcpConnectionState` interno, `tcp_checksum` | incluidos en `stack` |
 | `socket` | [`socket.rs`](../src/socket.rs) | Trait `Socket`, direcciones y tabla de descriptores | `Socket`, `SocketAddr`, `AddressFamily`, `SocketType`, `SocketTable` | 3 |
 | `netdev` | [`netdev.rs`](../src/netdev.rs) | Contrato de interfaz de red y flags `IFF_*` | `NetDevice`, `NetdevFlags` | 1 |
 | `loopback` | [`loopback.rs`](../src/loopback.rs) | Interfaz `lo` en memoria con cola acotada | `LoopbackDevice` | 5 |
 | `netlink` | [`netlink.rs`](../src/netlink.rs) | Cabeceras netlink, flags, atributos y alineación | `NlMsgHeader`, `NlMsgFlags`, `NetlinkMessage`, `NlAttrHeader` | 5 |
 
-Total actual: **49 tests de host**.
+Total actual: **83 tests de host** (49 unitarios y 34 de integración en
+`tests/`).
 
 ## Contratos con el kernel y reglas de dependencia
 
@@ -92,9 +95,15 @@ kernel-net -> kernel-abi   (Errno)
 
 Contratos que no deben romperse:
 
+- `NetStack<D>` es genérica sobre `NetDevice` y no conoce procesos ni
+  syscalls. `poll` drena el dispositivo sin bloquear y devuelve si procesó
+  alguna trama; el llamador decide cuándo repetir y cómo despertar waiters.
+- `NetConfig` es estática (`ip`, `prefix_len`, `gateway`, `dns`). La pila no
+  negocia configuración ni tiene rutas múltiples.
 - `Socket` es object-safe y usa `&self`; cada implementación sincroniza sus
   colas. `SocketTable` reparte descriptores desde `FIRST_DYNAMIC_FD = 3`,
-  capacidad por defecto 1024 y errores `EMFILE`/`EBADF`.
+  capacidad por defecto 1024 y errores `EMFILE`/`EBADF`. La pila no usa esta
+  tabla: `kernel` mantiene sus propios puertos y descriptores.
 - `NetDevice` expone nombre, MAC, MTU, flags, `send` y `recv`; los métodos de
   envío/recepción devuelven `NotSupported` por defecto para no romper
   implementaciones existentes.
@@ -102,21 +111,25 @@ Contratos que no deben romperse:
   cortar y devuelven `InvalidArgument`, `Corrupted` o `NotSupported` según el
   caso.
 - Los campos de red van en big-endian; netlink es little-endian.
-- No hay estado global mutable: las tablas y cachés las posee el llamador.
-- Los ticks de `ArpCache` son abstractos; por convención, segundos. La caché no
-  genera tráfico ARP.
+- No hay estado global mutable en este crate: `NetStack` y las tablas las posee
+  el llamador. `kernel` sí publica una pila global protegida por `SpinLock`.
+- Los ticks de `ArpCache` son abstractos; `NetStack` los incrementa en cada
+  `poll`. La pila no genera tráfico ARP por sí sola: solo al resolver un
+  siguiente salto.
 
 Integración con `kernel`:
 
-- `kernel` reexporta el crate como `kernel::net`.
-- El bloqueo, las wait queues, las syscalls y la traducción de `poll` pertenecen
-  a `kernel`; aquí solo se expone la interfaz no bloqueante y
-  `poll_readable`/`poll_writable`.
-- No hay pipeline RX/TX ni registro de protocolos: los módulos son independientes
-  y testeables, no una pila conectada.
-- virtio-net no existe todavía. El transporte virtio puede vivir en
-  `kernel-drivers`; la implementación de `NetDevice` se compone en `kernel`, que
-  depende de ambos crates y respeta las reglas de dependencia.
+- `kernel` reexporta el crate como `kernel::net_api`; además, el módulo local
+  `kernel::net` contiene la pila global, los sockets UDP/TCP y el `poll` que
+  drena la NIC desde los hooks.
+- El bloqueo, las wait queues, las syscalls y la traducción de `poll`
+  pertenecen a `kernel`; aquí se expone la API no bloqueante y
+  `udp_readable`/`tcp_readable`/`tcp_writable`.
+- `kernel/src/virtio_net.rs` implementa `NetDevice` sobre virtio-net legacy y
+  `kernel/src/net.rs` construye `NetStack<VirtioNet>` con la configuración de
+  QEMU user-mode.
+- La pila no tiene `listen`/`accept`, retransmisión, RTT ni ventana dinámica;
+  esas piezas son deuda de TCP, no una responsabilidad de `kernel`.
 
 Reglas de dependencia:
 
@@ -128,7 +141,7 @@ Reglas de dependencia:
 - Sin procesos, scheduler, señales, wait queues ni bloqueo; eso vive en
   `kernel`.
 - `addr` y `checksum` son la base; `socket`/`netdev`/`loopback` no deben
-  importar `tcp`/`udp` para evitar acoplar transporte y descriptor.
+  importar `stack`/`tcp`/`udp` para evitar acoplar transporte y descriptor.
 
 ## Tests host y smokes QEMU
 
@@ -141,54 +154,54 @@ cargo check -p kernel-net
 
 Cobertura de host: parseo y formato de direcciones, checksum RFC 1071,
 Ethernet/ARP, IPv4 y fragmentos, UDP, estados TCP, tabla de sockets, flags de
-netdevice, loopback y cabeceras netlink.
+netdevice, loopback, cabeceras netlink, pila ARP/UDP/ICMP y cliente TCP con un
+`NetDevice` fake (`tests/support`).
 
-No hay smoke QEMU de red porque todavía no existe un driver de red ni un
-pipeline que conecte un `NetDevice` con Ethernet/IPv4. `virtio-smoke.py` prueba
-virtio-blk y virtio-rng, no virtio-net. Cuando exista la integración, el smoke
-debe ir en `repos/kernel-tests/qemu/` y ejecutarse desde la raíz del workspace,
-por ejemplo:
+Los smokes de guest ya existen y se ejecutan desde la raíz del workspace con la
+ESP preparada:
 
 ```bash
 python3 repos/kernel-tests/qemu/net-smoke.py esp
+python3 repos/kernel-tests/qemu/tcp-smoke.py esp
 ```
 
-Ese script no existe hoy; no debe documentarse como disponible. Tampoco hay
-carpeta `tests/` local: los 49 tests son unitarios y viven en cada módulo.
+`net-smoke.py` arranca QEMU/OVMF con virtio-net legacy y user-mode networking,
+levanta un servidor UDP en `10.0.2.2:45678` y exige `net: ok` y
+`net: status=0`. `tcp-smoke.py` hace lo mismo con un servidor TCP de eco en
+`10.0.2.2:45679` y exige `tcp: ok` y `tcp: status=0`. La matriz los ejecuta por
+defecto (`NET=1`, `TCP=1`) y los omite con el valor `0`.
 
 ## Límites, deuda y próximos pasos
 
 Límites actuales:
 
-- Sin pipeline de recepción/transmisión ni registro de protocolos.
-- Sin ICMP; `IPPROTO_ICMP` es solo una constante.
-- Sin checksum UDP/TCP con pseudo-cabecera ni reensamblado de fragmentos IPv4.
-- Sin sockets UDP/TCP conectados a la pila, wait queues ni integración con
-  syscalls.
-- Sin retransmisión, RTO, ventanas ni temporizadores TCP; la máquina de estados
-  solo modela apertura/cierre.
-- Loopback no inyecta en IPv4/ICMP; ARP no genera tráfico.
-- Sin virtio-net ni ningún driver de red.
+- Una sola interfaz y configuración estática; sin rutas, DHCP ni DNS resuelto
+  en la pila (`NetConfig::dns` es informativo).
+- IPv4 sin reensamblado de fragmentos: la pila descarta los fragmentos.
+- ICMP solo responde a echo request; no hay errores ICMP ni otros tipos.
+- UDP: sin checksum de salida, sin `connect` en la pila (el peer lo filtra
+  `kernel`), cola de 16 datagramas o 64 KiB por socket con descarte del más
+  antiguo.
+- TCP: solo apertura activa. Sin `listen`/`accept`, retransmisión, RTO,
+  temporizadores, ventana dinámica ni reensamblado fuera de orden; un `send`
+  acepta como mucho un MSS y la ventana anunciada es fija (65535).
 - Sin IPv6, NAT, netfilter, DHCP, DNS ni TLS; esas piezas son de userland o
   quedan fuera de v1.
 - netlink solo define cabeceras, flags y alineación; no hay familias
   registradas.
 
-Deuda y próximos pasos coherentes con F3:
+Deuda y próximos pasos coherentes con F3.3:
 
-1. Conectar loopback con IPv4/ICMP para un ping local.
-2. Implementar checksums UDP/TCP con pseudo-cabecera.
-3. Sockets UDP/TCP sobre `SocketTable` y wait queues, con la integración de
-   bloqueo en `kernel`.
-4. Retransmisión TCP con RTO/backoff y ventana simple.
-5. ARP request/reply sobre un `NetDevice` real, con virtio-net como primer
-   driver.
-6. netlink: `KOBJECT_UEVENT` y `ROUTE` con atributos.
-7. Fuzzing de los parsers ARP/IPv4/TCP.
+1. TCP completo: retransmisión con RTO/backoff, temporizadores, ventana
+   dinámica y reensamblado de segmentos fuera de orden.
+2. Servidor TCP: `listen`/`accept`, backlog y sockets pasivos.
+3. Checksum UDP de salida y reensamblado de fragmentos IPv4.
+4. Configuración dinámica (DHCP/DNS) e interfaz múltiple con rutas.
+5. netlink: `KOBJECT_UEVENT` y `ROUTE` con atributos.
+6. Fuzzing de los parsers ARP/IPv4/TCP y del demultiplexado de la pila.
 
-`virtio-net` y la red de F3 son trabajo pendiente; no deben presentarse como
-implementados. Para `xpm`/`xpkg`, la descarga y verificación requieren primero
-esta pila y el driver de red.
+Para `xpm`/`xpkg`, la descarga por HTTP/TLS y la verificación de firmas siguen
+siendo trabajo de userland sobre esta pila.
 
 ## Documentos relacionados y mantenimiento
 
@@ -196,16 +209,18 @@ esta pila y el driver de red.
 - [`tecnica.md`](tecnica.md): diseño, formatos y limitaciones.
 - [`estructura.md`](estructura.md): árbol, módulos y reglas de dependencia.
 - En el workspace, `repos/kernel-tests/qemu/README.md` documenta los smokes
-  existentes y sus variables.
+  existentes y sus variables; `repos/kernel/docs/tecnica/06-virtio.md` describe
+  el driver virtio-net y `repos/kernel/docs/tecnica/04-ipc-terminal-proc.md` la
+  integración con `poll`.
 
 Al cambiar este repo:
 
 1. Si añades un módulo, actualiza el mapa de módulos de este índice y el de
    `estructura.md`.
 2. Si añades tests, actualiza el recuento y la columna de verificación; el
-   número vigente se obtiene de los `#[test]` de `src/`.
-3. Si añades un smoke, enlaza el script y sus variables en la tabla de tests;
-   no anuncies scripts que aún no existen.
+   número vigente se obtiene de los `#[test]` de `src/` y `tests/`.
+3. Si cambias la API de `NetStack`, actualiza `tecnica.md` §8 y la tabla de
+   interfaz pública de `../README.md`.
 4. No dupliques el diseño de `tecnica.md`; enlaza la sección concreta y verifica
    los enlaces a `../src/`.
 5. Mantén la regla de capas: protocolos puros arriba, `NetDevice` como seam de

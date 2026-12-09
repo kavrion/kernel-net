@@ -11,7 +11,9 @@
 //! - an ARP cache with expiry, a TCP state machine and a socket descriptor
 //!   table ([`arp`], [`tcp`], [`socket`]);
 //! - the netdevice trait, a loopback device and netlink headers ([`netdev`],
-//!   [`loopback`], [`netlink`]).
+//!   [`loopback`], [`netlink`]);
+//! - a minimal IPv4 stack with ARP, ICMP echo and UDP over a [`NetDevice`]
+//!   ([`stack`]).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
@@ -26,6 +28,7 @@ pub mod loopback;
 pub mod netdev;
 pub mod netlink;
 pub mod socket;
+pub mod stack;
 pub mod tcp;
 pub mod udp;
 
@@ -37,5 +40,6 @@ pub use loopback::LoopbackDevice;
 pub use netdev::{NetDevice, NetdevFlags};
 pub use netlink::{NlMsgFlags, NlMsgHeader};
 pub use socket::{AddressFamily, Socket, SocketAddr, SocketTable, SocketType};
+pub use stack::{NetConfig, NetStack};
 pub use tcp::{TcpConnection, TcpEvent, TcpHeader, TcpState};
 pub use udp::UdpHeader;
