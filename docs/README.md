@@ -2,10 +2,11 @@
 
 Esta carpeta documenta `kernel-net`, la pila IPv4 y los módulos de red del
 kernel: direcciones, checksum, cabeceras Ethernet/ARP/IPv4/UDP/TCP, caché ARP,
-máquina de estados TCP, `NetStack<D>`, tabla de sockets, trait de netdevice,
-loopback y cabeceras netlink. El índice no repite el diseño de `tecnica.md` ni
-el árbol de `estructura.md`; sirve para localizar el módulo, la sección y la
-prueba de cada cambio.
+máquina de estados TCP (cliente y servidor pasivo), `NetStack<D>`, tabla de
+sockets, trait de netdevice, loopback, cabeceras netlink y el códec/estado del
+cliente DHCP. El índice no repite el diseño de `tecnica.md` ni el árbol de
+`estructura.md`; sirve para localizar el módulo, la sección y la prueba de cada
+cambio.
 
 ## Qué es esta carpeta y cómo usarla
 
@@ -23,7 +24,8 @@ Rutas de lectura recomendadas:
 |---|---|
 | Consumir la API desde `kernel` | `../README.md` → `tecnica.md` §1-§2 → módulo concreto |
 | Añadir un protocolo | `estructura.md` §4 «Un protocolo nuevo» → `tecnica.md` §5-§8 |
-| Trabajar en UDP o TCP | `tecnica.md` §8 «Pila IPv4» → `../src/stack.rs`/`../src/stack/tcp.rs` |
+| Trabajar en UDP o TCP | `tecnica.md` §8 «Pila IPv4» → `../src/stack.rs` y `../src/stack/tcp/` |
+| Añadir o cambiar DHCP | `tecnica.md` §8.5 → `../src/dhcp.rs`, `../tests/dhcp.rs` |
 | Integrar un driver de red | `estructura.md` §4 «Un `NetDevice` nuevo» → `tecnica.md` §9 |
 | Revisar límites | `tecnica.md` §12 → `estructura.md` «Qué no debe entrar» |
 
@@ -54,7 +56,7 @@ Referencias primarias fuera de `docs/`:
 | Detectar o reensamblar fragmentos | `tecnica.md` §6 | `../src/ipv4.rs` (`is_fragment`); la pila descarta fragmentos | `ipv4::tests`, `tests/stack_ipv4.rs` |
 | Implementar o cambiar ARP | `tecnica.md` §5 y §8 | `../src/arp.rs`, `../src/stack.rs` (`arp_resolve`, `send_arp_request`) | `arp::tests`, `tests/stack.rs` |
 | Entender `NetStack` o `poll` | `tecnica.md` §8 | `../src/stack.rs` (`NetStack`, `NetConfig`, `poll`) | `tests/stack.rs`, `tests/stack_ipv4.rs` |
-| Trabajar en el cliente TCP | `tecnica.md` §7 y §8 | `../src/tcp.rs`, `../src/stack/tcp.rs` | `tcp::tests`, `tests/tcp_stack.rs` |
+| Trabajar en TCP (cliente o servidor) | `tecnica.md` §7, §8.3 y §8.4 | `../src/tcp.rs`, `../src/stack/tcp.rs`, `../src/stack/tcp/{segment,server}.rs` | `tcp::tests`, `tests/tcp_stack.rs`, `tests/tcp_server.rs` |
 | Añadir o cambiar UDP | `tecnica.md` §7 y §8 | `../src/udp.rs`, `../src/stack.rs` (`udp_*`) | `udp::tests`, `tests/stack.rs` |
 | Integrar un `NetDevice` real | `estructura.md` «Un `NetDevice` nuevo» | `../src/netdev.rs` (`NetDevice`); el driver se compone en `kernel` | `netdev::tests`; smokes `net`/`tcp` |
 | Añadir una familia netlink | `estructura.md` «Una familia netlink» | `../src/netlink.rs` | `netlink::tests` |
@@ -74,14 +76,17 @@ Referencias primarias fuera de `docs/`:
 | `ipv4` | [`ipv4.rs`](../src/ipv4.rs) | Cabecera IPv4, longitudes, checksum y detección de fragmentos | `Ipv4Header`, `IPPROTO_ICMP`, `IPPROTO_TCP`, `IPPROTO_UDP` | 6 |
 | `udp` | [`udp.rs`](../src/udp.rs) | Cabecera UDP de 8 bytes y validación de longitudes | `UdpHeader` | 3 |
 | `tcp` | [`tcp.rs`](../src/tcp.rs) | Cabecera TCP, estados/eventos y contenedor de conexión | `TcpHeader`, `TcpState`, `TcpEvent`, `TcpConnection` | 8 |
-| `stack` | [`stack.rs`](../src/stack.rs) | Pila IPv4 sobre `NetDevice`: ARP, ICMP echo reply, UDP, TCP cliente y bucle de `poll` | `NetStack`, `NetConfig`, `udp_*`, `tcp_*`, constantes de cola y MSS | 34 (integración) |
-| `stack/tcp` | [`stack/tcp.rs`](../src/stack/tcp.rs) | Estado por puerto TCP, demultiplexado, handshake, datos, FIN/RST y checksum | `TcpConnectionState` interno, `tcp_checksum` | incluidos en `stack` |
+| `dhcp` | [`dhcp.rs`](../src/dhcp.rs) | Códec BOOTP/DHCP, opciones y máquina de estados del cliente | `DhcpMessage`, `DhcpOptions`, `DhcpClient`, `DhcpLease`, `DhcpEvent` | 11 |
+| `stack` | [`stack.rs`](../src/stack.rs) | Pila IPv4 sobre `NetDevice`: ARP, ICMP echo reply, UDP, TCP activo/pasivo y bucle de `poll` | `NetStack`, `NetConfig`, `TcpAccepted`, `udp_*`, `tcp_*`, constantes de cola, MSS y backlog | 46 (integración) |
+| `stack/tcp` | [`stack/tcp.rs`](../src/stack/tcp.rs) | Estado por conexión, demultiplexado, handshake, datos, FIN/RST y cierre | `TcpConnectionState` interno, `tcp_checksum` | incluidos en `stack` |
+| `stack/tcp/server` | [`stack/tcp/server.rs`](../src/stack/tcp/server.rs) | Listeners, `SYN_RECEIVED`, colas de pendientes/aceptadas y handles efímeros | `TcpAccepted`, `TCP_DEFAULT_BACKLOG`, `TCP_MAX_BACKLOG` | incluidos en `tcp_server` |
+| `stack/tcp/segment` | [`stack/tcp/segment.rs`](../src/stack/tcp/segment.rs) | Constructores de segmento, opción MSS, checksum y comparación de secuencias | `tcp_checksum` | incluidos en `tcp_stack`/`tcp_server` |
 | `socket` | [`socket.rs`](../src/socket.rs) | Trait `Socket`, direcciones y tabla de descriptores | `Socket`, `SocketAddr`, `AddressFamily`, `SocketType`, `SocketTable` | 3 |
 | `netdev` | [`netdev.rs`](../src/netdev.rs) | Contrato de interfaz de red y flags `IFF_*` | `NetDevice`, `NetdevFlags` | 1 |
 | `loopback` | [`loopback.rs`](../src/loopback.rs) | Interfaz `lo` en memoria con cola acotada | `LoopbackDevice` | 5 |
 | `netlink` | [`netlink.rs`](../src/netlink.rs) | Cabeceras netlink, flags, atributos y alineación | `NlMsgHeader`, `NlMsgFlags`, `NetlinkMessage`, `NlAttrHeader` | 5 |
 
-Total actual: **83 tests de host** (49 unitarios y 34 de integración en
+Total actual: **106 tests de host** (49 unitarios y 57 de integración en
 `tests/`).
 
 ## Contratos con el kernel y reglas de dependencia
@@ -99,7 +104,8 @@ Contratos que no deben romperse:
   syscalls. `poll` drena el dispositivo sin bloquear y devuelve si procesó
   alguna trama; el llamador decide cuándo repetir y cómo despertar waiters.
 - `NetConfig` es estática (`ip`, `prefix_len`, `gateway`, `dns`). La pila no
-  negocia configuración ni tiene rutas múltiples.
+  negocia configuración ni tiene rutas múltiples; el cliente DHCP solo produce
+  el estado/lease, que `kernel` aplicará al arrancar.
 - `Socket` es object-safe y usa `&self`; cada implementación sincroniza sus
   colas. `SocketTable` reparte descriptores desde `FIRST_DYNAMIC_FD = 3`,
   capacidad por defecto 1024 y errores `EMFILE`/`EBADF`. La pila no usa esta
@@ -116,6 +122,15 @@ Contratos que no deben romperse:
 - Los ticks de `ArpCache` son abstractos; `NetStack` los incrementa en cada
   `poll`. La pila no genera tráfico ARP por sí sola: solo al resolver un
   siguiente salto.
+- `tcp_listen`/`tcp_accept` son no bloqueantes: el listener encola handshakes
+  completados y `tcp_accept` devuelve `TcpAccepted { handle, remote_ip,
+  remote_port }` o `None`. El handle es un puerto efímero interno distinto del
+  puerto de escucha; no colisiona con sockets cliente ni listeners. Las colas
+  de pendientes y aceptadas se acotan con `backlog` (máximo
+  `TCP_MAX_BACKLOG`); al llenarse se rechaza el `SYN` con RST|ACK.
+- `dhcp` es puro: no abre sockets, no arma temporizadores y no toca
+  `NetConfig`. `DhcpClient` consume payloads UDP de 68→67 y devuelve
+  `DhcpEvent`; solo conserva el primer router y el primer DNS de las opciones.
 
 Integración con `kernel`:
 
@@ -128,8 +143,11 @@ Integración con `kernel`:
 - `kernel/src/virtio_net.rs` implementa `NetDevice` sobre virtio-net legacy y
   `kernel/src/net.rs` construye `NetStack<VirtioNet>` con la configuración de
   QEMU user-mode.
-- La pila no tiene `listen`/`accept`, retransmisión, RTT ni ventana dinámica;
-  esas piezas son deuda de TCP, no una responsabilidad de `kernel`.
+- La pila expone `listen`/`accept` no bloqueantes, pero no tiene
+  retransmisión, RTT, temporizadores ni ventana dinámica. `kernel` mantiene
+  todavía las syscalls 41-53 sin `listen`/`accept`; cablearlas, el bloqueo y
+  las wait queues son trabajo de `kernel`, no de este crate. La aplicación de
+  DHCP al arranque y sus temporizadores tampoco están aquí.
 
 Reglas de dependencia:
 
@@ -154,8 +172,8 @@ cargo check -p kernel-net
 
 Cobertura de host: parseo y formato de direcciones, checksum RFC 1071,
 Ethernet/ARP, IPv4 y fragmentos, UDP, estados TCP, tabla de sockets, flags de
-netdevice, loopback, cabeceras netlink, pila ARP/UDP/ICMP y cliente TCP con un
-`NetDevice` fake (`tests/support`).
+netdevice, loopback, cabeceras netlink, pila ARP/UDP/ICMP, cliente y servidor
+TCP con un `NetDevice` fake (`tests/support`), y códec/estado DHCP sin red.
 
 Los smokes de guest ya existen y se ejecutan desde la raíz del workspace con la
 ESP preparada:
@@ -175,17 +193,22 @@ defecto (`NET=1`, `TCP=1`) y los omite con el valor `0`.
 
 Límites actuales:
 
-- Una sola interfaz y configuración estática; sin rutas, DHCP ni DNS resuelto
-  en la pila (`NetConfig::dns` es informativo).
+- Una sola interfaz y configuración estática; sin rutas ni configuración
+  dinámica aplicada. El módulo `dhcp` calcula el lease, pero no toca
+  `NetConfig`; `NetConfig::dns` sigue siendo informativo.
 - IPv4 sin reensamblado de fragmentos: la pila descarta los fragmentos.
 - ICMP solo responde a echo request; no hay errores ICMP ni otros tipos.
 - UDP: sin checksum de salida, sin `connect` en la pila (el peer lo filtra
   `kernel`), cola de 16 datagramas o 64 KiB por socket con descarte del más
   antiguo.
-- TCP: solo apertura activa. Sin `listen`/`accept`, retransmisión, RTO,
-  temporizadores, ventana dinámica ni reensamblado fuera de orden; un `send`
-  acepta como mucho un MSS y la ventana anunciada es fija (65535).
-- Sin IPv6, NAT, netfilter, DHCP, DNS ni TLS; esas piezas son de userland o
+- TCP: apertura activa y pasiva (`listen`/`accept`) con colas acotadas. Sin
+  retransmisión, RTO, temporizadores, ventana dinámica ni reensamblado fuera de
+  orden; un `send` acepta como mucho un MSS y la ventana anunciada es fija
+  (65535). No hay `TIME_WAIT` temporizado: el handle permanece hasta
+  `tcp_unbind`.
+- DHCP: solo cliente (DISCOVER/OFFER/REQUEST/ACK/NAK), sin renovación,
+  rebinding, relay/agente ni servidor; sin temporizadores ni sockets.
+- Sin IPv6, NAT, netfilter, DNS aplicado ni TLS; esas piezas son de userland o
   quedan fuera de v1.
 - netlink solo define cabeceras, flags y alineación; no hay familias
   registradas.
@@ -194,11 +217,13 @@ Deuda y próximos pasos coherentes con F3.3:
 
 1. TCP completo: retransmisión con RTO/backoff, temporizadores, ventana
    dinámica y reensamblado de segmentos fuera de orden.
-2. Servidor TCP: `listen`/`accept`, backlog y sockets pasivos.
+2. Cablear `listen`/`accept` en `kernel`: syscalls, `FdObject::Socket`, wait
+   queues y traducción de handles a descriptores.
 3. Checksum UDP de salida y reensamblado de fragmentos IPv4.
-4. Configuración dinámica (DHCP/DNS) e interfaz múltiple con rutas.
+4. Aplicación de DHCP/DNS al arranque, temporizadores de descubrimiento y
+   renovación, e interfaz múltiple con rutas.
 5. netlink: `KOBJECT_UEVENT` y `ROUTE` con atributos.
-6. Fuzzing de los parsers ARP/IPv4/TCP y del demultiplexado de la pila.
+6. Fuzzing de los parsers ARP/IPv4/TCP/DHCP y del demultiplexado de la pila.
 
 Para `xpm`/`xpkg`, la descarga por HTTP/TLS y la verificación de firmas siguen
 siendo trabajo de userland sobre esta pila.

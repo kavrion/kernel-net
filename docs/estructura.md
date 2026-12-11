@@ -18,9 +18,13 @@ kernel-net/
 │   ├── ipv4.rs           # cabecera IPv4 y detección de fragmentos
 │   ├── udp.rs            # cabecera UDP
 │   ├── tcp.rs            # cabecera TCP y máquina de estados
+│   ├── dhcp.rs           # códec BOOTP/DHCP y máquina de estados del cliente
 │   ├── stack.rs          # NetStack: ARP, IPv4, ICMP, UDP y demux TCP
 │   ├── stack/
-│   │   └── tcp.rs        # estado por puerto, handshake, dados y checksum
+│   │   ├── tcp.rs        # estado por conexión, handshake, datos y cierre
+│   │   └── tcp/
+│   │       ├── segment.rs # constructores, MSS, checksum y secuencias
+│   │       └── server.rs  # listeners, SYN_RECV, backlogs y handles
 │   ├── socket.rs         # trait Socket y SocketTable
 │   ├── netdev.rs         # trait NetDevice y flags
 │   ├── loopback.rs       # LoopbackDevice
@@ -30,7 +34,9 @@ kernel-net/
 │   │   └── mod.rs        # NetDevice fake y helpers de frames
 │   ├── stack.rs          # ARP, ICMP, UDP y API de NetStack
 │   ├── stack_ipv4.rs     # IPv4, checksum, gateway y broadcast
-│   └── tcp_stack.rs      # handshake, datos, FIN/RST y checksum TCP
+│   ├── tcp_stack.rs      # handshake, datos, FIN/RST y checksum TCP
+│   ├── tcp_server.rs     # listen/accept, SYN_RECV, datos, FIN/RST y backlog
+│   └── dhcp.rs           # códec, opciones y estados DISCOVER/OFFER/REQUEST/ACK
 └── docs/
     ├── README.md         # índice y estado
     ├── tecnica.md        # diseño y limitaciones
@@ -38,8 +44,9 @@ kernel-net/
 ```
 
 No hay `benches/` ni `examples/`. Los tests unitarios viven en cada módulo con
-`#[cfg(test)] mod tests`; los de integración, en `tests/`, comparten
-`tests/support/mod.rs` como `NetDevice` fake.
+`#[cfg(test)] mod tests`; los de integración de la pila comparten
+`tests/support/mod.rs` como `NetDevice` fake, mientras `tests/dhcp.rs` usa
+helpers propios y no necesita red.
 
 ## Responsabilidad de cada archivo
 
@@ -54,8 +61,11 @@ No hay `benches/` ni `examples/`. Los tests unitarios viven en cada módulo con
 | `src/ipv4.rs` | Cabecera IPv4, longitudes, checksum y flag de fragmento |
 | `src/udp.rs` | Cabecera UDP de 8 bytes y validación de longitud |
 | `src/tcp.rs` | Cabecera TCP, estados/eventos y `TcpConnection` |
-| `src/stack.rs` | `NetStack<D>`: configuración, `poll`, resolución ARP, ICMP echo reply, colas UDP, puertos y despacho TCP |
-| `src/stack/tcp.rs` | `TcpConnectionState` por puerto, ISN/MSS, ACK, FIN/RST y checksum con pseudo-cabecera |
+| `src/dhcp.rs` | Cabecera BOOTP/DHCP, opciones, builders DISCOVER/REQUEST y máquina de estados del cliente |
+| `src/stack.rs` | `NetStack<D>`: configuración, `poll`, resolución ARP, ICMP echo reply, colas UDP, puertos y despacho TCP activo/pasivo |
+| `src/stack/tcp.rs` | `TcpConnectionState` por conexión, ISN/MSS, ACK, FIN/RST y despacho |
+| `src/stack/tcp/segment.rs` | Constructores de segmento, opción MSS, checksum con pseudo-cabecera y comparación de secuencias |
+| `src/stack/tcp/server.rs` | `TcpListener`, `SYN_RECEIVED`, colas de pendientes/aceptadas y handles efímeros |
 | `src/socket.rs` | Trait `Socket`, `SocketAddr` y tabla de descriptores |
 | `src/netdev.rs` | Trait `NetDevice` y `NetdevFlags` |
 | `src/loopback.rs` | Implementación en memoria de `NetDevice` |
@@ -64,6 +74,8 @@ No hay `benches/` ni `examples/`. Los tests unitarios viven en cada módulo con
 | `tests/stack.rs` | Integración de ARP, ICMP, UDP y API pública de `NetStack` |
 | `tests/stack_ipv4.rs` | Integración de IPv4, checksums, gateway y broadcast |
 | `tests/tcp_stack.rs` | Integración del cliente TCP: handshake, datos, MSS, FIN/RST y checksum |
+| `tests/tcp_server.rs` | Integración del servidor TCP: listen/accept, SYN_RECV, datos, FIN/RST, backlog y handles |
+| `tests/dhcp.rs` | Integración del códec/estado DHCP: opciones, cotas, OFFER/REQUEST/ACK/NAK y transiciones |
 | `README.md` | Resumen y comandos |
 | `docs/README.md` | Índice y estado |
 | `docs/tecnica.md` | Diseño, formatos y limitaciones |
@@ -80,8 +92,11 @@ lib
 ├── ipv4          -> addr, checksum
 ├── udp           -> kernel-core (errores)
 ├── tcp           -> kernel-abi (Errno), kernel-core
+├── dhcp          -> addr, kernel-core (errores)
 ├── stack         -> addr, arp, checksum, ethernet, ipv4, netdev, udp, stack/tcp
-├── stack/tcp     -> addr, checksum, ipv4, netdev, tcp
+├── stack/tcp     -> addr, ipv4, netdev, tcp, stack/tcp/{segment,server}
+├── stack/tcp/segment -> addr, checksum, ipv4, tcp
+├── stack/tcp/server  -> addr, ipv4, netdev, tcp, stack/tcp/segment, stack
 ├── socket        -> addr, kernel-abi, kernel-core
 ├── netdev        -> addr, kernel-core
 ├── loopback      -> netdev, addr, kernel-core (SpinLock)
@@ -121,6 +136,16 @@ descriptor. `stack` es la única pieza que conoce todos los protocolos y el
    integración, `tests/tcp_stack.rs` y `tests/stack.rs`, usan el `NetDevice`
    fake.
 
+### Un cliente de configuración nuevo (DHCP, ...)
+
+- Mantén el códec y la máquina de estados puros en `src/<protocolo>.rs`:
+  reciben bytes, devuelven eventos o bytes, y no abren sockets ni tocan
+  `NetConfig`.
+- Los temporizadores, la retransmisión y la aplicación de la configuración al
+  arranque van en `kernel`; este crate solo expone estados y leases.
+- Tests de host en `tests/<protocolo>.rs`: roundtrip, opciones, paquetes
+  truncados/corruptos y todas las transiciones válidas e inválidas.
+
 ### Un `NetDevice` nuevo
 
 - La implementación real (virtio-net, e1000, ...) se compone en `kernel`, que
@@ -148,8 +173,9 @@ descriptor. `stack` es la única pieza que conoce todos los protocolos y el
 
 - **Unitarios**: en cada archivo, `#[cfg(test)] mod tests` (49 tests).
 - **Integración de la pila**: en `tests/` (`stack.rs`, `stack_ipv4.rs`,
-  `tcp_stack.rs`) con `tests/support/mod.rs` como `NetDevice` fake (34 tests;
-  83 en total). No requieren red real.
+  `tcp_stack.rs`, `tcp_server.rs`) con `tests/support/mod.rs` como `NetDevice`
+  fake, más `tests/dhcp.rs` sin red (57 tests; 106 en total). No requieren red
+  real.
 - **Fuzzing de parsers**: en la infraestructura de tests del workspace, no como
   código de producción en `src/`.
 - Los tests pueden usar `unwrap()`/`expect()`; el código no-test no.
@@ -161,7 +187,9 @@ descriptor. `stack` es la única pieza que conoce todos los protocolos y el
 - Números de syscall, tablas de errno o estructuras ABI de usuario:
   `kernel-abi`.
 - Procesos, scheduler, señales, wait queues o bloqueo: `kernel`.
-- DHCP, DNS, TLS, herramientas de red o captura de paquetes: userland.
+- Aplicación de DHCP al arranque, sockets/temporizadores DHCP, DNS, TLS,
+  herramientas de red o captura de paquetes: `kernel`/userland. El códec y la
+  máquina de estados del cliente DHCP sí viven aquí porque son lógica pura.
 - Crates externos (`smoltcp`, `pnet`, etc.) o `unsafe`.
 - Estado global mutable o tablas de sockets globales sin dueño.
 - Copias de cabeceras Linux completas que no se usen.
@@ -171,8 +199,10 @@ descriptor. `stack` es la única pieza que conoce todos los protocolos y el
 - Límite blando de 600 líneas y duro de 800. Al superarlo, divide por
   responsabilidad (`stack/`, `udp/`, `tcp/`, `netlink/`) con `mod.rs` que solo
   declare y reexporte.
-- `stack.rs` ronda 525 líneas y `stack/tcp.rs` 624; ambos quedan por debajo del
-  límite duro. Si crece TCP, el corte natural es `stack/tcp/{state,segment}.rs`.
+- `stack.rs` ronda 530 líneas, `stack/tcp.rs` 591, `dhcp.rs` 574,
+  `stack/tcp/server.rs` 340 y `stack/tcp/segment.rs` 151; todos quedan por
+  debajo del límite blando. Si crece TCP, el siguiente corte natural es
+  `stack/tcp/{state,segment}.rs`.
 - `#[repr(C)]` para cabeceras ABI; tests de `size_of`/`offset_of` cuando
   aplique.
 - Big-endian en los campos de red; netlink es little-endian.

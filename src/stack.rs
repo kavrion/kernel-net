@@ -1,20 +1,22 @@
-//! Minimal IPv4 stack: ARP, ICMP echo, UDP and an active TCP client over a
+//! Minimal IPv4 stack: ARP, ICMP echo, UDP and active/passive TCP over a
 //! [`NetDevice`].
 //!
 //! The stack is deliberately small and has no process/scheduler dependency.
 //! The caller drives it with [`NetStack::poll`] (drain the device and process
-//! frames), the UDP socket API and the active TCP connection API
-//! ([`NetStack::tcp_connect`], [`NetStack::tcp_send`], [`NetStack::tcp_recv`]).
+//! frames), the UDP socket API and the TCP connection API
+//! ([`NetStack::tcp_connect`], [`NetStack::tcp_listen`],
+//! [`NetStack::tcp_accept`], [`NetStack::tcp_send`], [`NetStack::tcp_recv`]).
 //!
 //! ARP: a miss broadcasts a request and returns [`KernelError::WouldBlock`].
 //! The datagram (or SYN) that triggered the miss is not buffered; the caller
 //! retries after a later `poll` has processed the reply.
 //!
-//! TCP limits: only active opens are modelled. There is no listener, no
-//! retransmission, no RTT estimation and no dynamic window; the advertised
-//! window is fixed and out-of-order segments are acknowledged (which asks the
-//! peer to retransmit) but not reassembled. Sequence numbers are tracked for
-//! the happy path and malformed/corrupt segments are dropped.
+//! TCP limits: passive opens queue completed handshakes up to a bounded
+//! backlog, but there is no retransmission, no RTT estimation and no dynamic
+//! window; the advertised window is fixed and out-of-order segments are
+//! acknowledged (which asks the peer to retransmit) but not reassembled.
+//! Sequence numbers are tracked for the happy path and malformed/corrupt
+//! segments are dropped.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
@@ -36,10 +38,11 @@ use crate::netdev::NetDevice;
 use crate::udp::{UDP_HEADER_LEN, UdpHeader};
 
 mod tcp;
-use tcp::TcpConnectionState;
 pub use tcp::{
-    TCP_DEFAULT_MSS, TCP_INITIAL_SEQ, TCP_MAX_MSS, TCP_RX_QUEUE_BYTES, TCP_WINDOW, tcp_checksum,
+    TCP_DEFAULT_BACKLOG, TCP_DEFAULT_MSS, TCP_INITIAL_SEQ, TCP_MAX_BACKLOG, TCP_MAX_MSS,
+    TCP_RX_QUEUE_BYTES, TCP_WINDOW, TcpAccepted, tcp_checksum,
 };
+use tcp::{TcpConnectionState, TcpListener};
 
 /// First ephemeral TCP/UDP port.
 pub const EPHEMERAL_PORT_START: u16 = 49152;
@@ -118,6 +121,7 @@ pub struct NetStack<D: NetDevice> {
     arp_events: VecDeque<(Ipv4Addr, MacAddr)>,
     udp_sockets: BTreeMap<u16, UdpQueue>,
     tcp_sockets: BTreeMap<u16, TcpConnectionState>,
+    tcp_listeners: BTreeMap<u16, TcpListener>,
     next_ephemeral: u16,
     next_seq: u32,
     ip_id: u16,
@@ -139,6 +143,7 @@ impl<D: NetDevice> NetStack<D> {
             arp_events: VecDeque::new(),
             udp_sockets: BTreeMap::new(),
             tcp_sockets: BTreeMap::new(),
+            tcp_listeners: BTreeMap::new(),
             next_ephemeral: EPHEMERAL_PORT_START,
             next_seq: TCP_INITIAL_SEQ,
             ip_id: 1,

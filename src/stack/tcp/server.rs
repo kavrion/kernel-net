@@ -1,0 +1,340 @@
+//! Passive TCP open: listeners, `SYN_RECEIVED` handshakes and accept queues.
+//!
+//! Accepted connections get a fresh ephemeral *handle* that never collides
+//! with a bound client port or a listener. The wire-side local port stays the
+//! listening port; the handle only selects the state in `NetStack`.
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+use core::cmp;
+
+use kernel_abi::Errno;
+use kernel_core::{KernelError, KernelResult};
+
+use crate::addr::Ipv4Addr;
+use crate::ipv4::IPV4_MIN_HEADER_LEN;
+use crate::netdev::NetDevice;
+use crate::tcp::{
+    TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN, TCP_MIN_HEADER_LEN, TcpEvent,
+    TcpHeader, TcpState,
+};
+
+use super::super::{
+    EPHEMERAL_PORT_END, EPHEMERAL_PORT_START, NetStack, TCP_DEFAULT_MSS, TCP_MAX_MSS, TCP_WINDOW,
+};
+use super::TcpConnectionState;
+use super::segment::{build_tcp_segment, build_tcp_segment_with_options, tcp_mss_option};
+
+/// Backlog used by [`NetStack::tcp_listen`](super::super::NetStack::tcp_listen).
+pub const TCP_DEFAULT_BACKLOG: usize = 8;
+/// Hard cap for the per-listener pending and accept queues.
+pub const TCP_MAX_BACKLOG: usize = 64;
+
+const TCP_MSS_OPTION_LEN: usize = 4;
+
+/// One connection popped from a listener's accept queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpAccepted {
+    /// Opaque connection handle used with `tcp_send`, `tcp_recv`, ...
+    pub handle: u16,
+    pub remote_ip: Ipv4Addr,
+    pub remote_port: u16,
+}
+
+struct PendingOpen {
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+    connection: TcpConnectionState,
+}
+
+/// Per-port passive-open state.
+pub(crate) struct TcpListener {
+    port: u16,
+    backlog: usize,
+    pending: Vec<PendingOpen>,
+    accept: VecDeque<(u16, Ipv4Addr, u16)>,
+    children: Vec<(Ipv4Addr, u16, u16)>,
+}
+
+impl TcpListener {
+    fn new(port: u16, backlog: usize) -> Self {
+        Self {
+            port,
+            backlog,
+            pending: Vec::new(),
+            accept: VecDeque::new(),
+            children: Vec::new(),
+        }
+    }
+
+    fn child(&self, remote_ip: Ipv4Addr, remote_port: u16) -> Option<u16> {
+        self.children
+            .iter()
+            .find(|(ip, port, _)| *ip == remote_ip && *port == remote_port)
+            .map(|(_, _, handle)| *handle)
+    }
+
+    fn pending_index(&self, remote_ip: Ipv4Addr, remote_port: u16) -> Option<usize> {
+        self.pending.iter().position(|pending| {
+            pending.remote_ip == remote_ip && pending.remote_port == remote_port
+        })
+    }
+
+    fn has_room_for_syn(&self) -> bool {
+        self.pending.len() < self.backlog && self.accept.len() < self.backlog
+    }
+
+    fn add_child(&mut self, handle: u16, remote_ip: Ipv4Addr, remote_port: u16) {
+        self.children.push((remote_ip, remote_port, handle));
+    }
+
+    pub(super) fn remove_child(&mut self, handle: u16) {
+        self.children.retain(|(_, _, child)| *child != handle);
+        self.accept.retain(|(child, _, _)| *child != handle);
+    }
+
+    pub(super) fn child_handles(&self) -> Vec<u16> {
+        self.children.iter().map(|(_, _, handle)| *handle).collect()
+    }
+
+    fn pop_accept(&mut self) -> Option<TcpAccepted> {
+        self.accept
+            .pop_front()
+            .map(|(handle, remote_ip, remote_port)| TcpAccepted {
+                handle,
+                remote_ip,
+                remote_port,
+            })
+    }
+}
+
+impl<D: NetDevice> NetStack<D> {
+    /// Reserve `port` as a passive-open listener with the default backlog.
+    pub fn tcp_listen(&mut self, port: u16) -> KernelResult<()> {
+        self.tcp_listen_with_backlog(port, TCP_DEFAULT_BACKLOG)
+    }
+
+    /// Reserve `port` as a listener with an explicit backlog.
+    ///
+    /// `backlog` bounds both the half-open (`SYN_RECEIVED`) queue and the
+    /// established accept queue; values above [`TCP_MAX_BACKLOG`] are clamped.
+    pub fn tcp_listen_with_backlog(&mut self, port: u16, backlog: usize) -> KernelResult<()> {
+        if port == 0 || backlog == 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        if self.tcp_sockets.contains_key(&port) || self.tcp_listeners.contains_key(&port) {
+            return Err(KernelError::Abi(Errno::EADDRINUSE));
+        }
+        let backlog = cmp::min(backlog, TCP_MAX_BACKLOG);
+        self.tcp_listeners
+            .insert(port, TcpListener::new(port, backlog));
+        Ok(())
+    }
+
+    /// Stop listening and release every connection owned by the listener.
+    pub fn tcp_unlisten(&mut self, port: u16) -> KernelResult<()> {
+        let Some(listener) = self.tcp_listeners.remove(&port) else {
+            return Err(KernelError::InvalidArgument);
+        };
+        for handle in listener.child_handles() {
+            self.tcp_sockets.remove(&handle);
+        }
+        Ok(())
+    }
+
+    /// Pop one fully established connection from the accept queue.
+    ///
+    /// `Ok(None)` means no completed handshake is waiting; half-open
+    /// connections are not returned. A port that is not a listener yields
+    /// [`KernelError::InvalidArgument`].
+    pub fn tcp_accept(&mut self, port: u16) -> KernelResult<Option<TcpAccepted>> {
+        let Some(listener) = self.tcp_listeners.get_mut(&port) else {
+            return Err(KernelError::InvalidArgument);
+        };
+        Ok(listener.pop_accept())
+    }
+
+    fn allocate_handle(&mut self) -> KernelResult<u16> {
+        let count = usize::from(EPHEMERAL_PORT_END - EPHEMERAL_PORT_START) + 1;
+        for _ in 0..count {
+            let handle = self.next_port();
+            if self.tcp_sockets.contains_key(&handle) || self.tcp_listeners.contains_key(&handle) {
+                continue;
+            }
+            return Ok(handle);
+        }
+        Err(KernelError::Abi(Errno::ENOBUFS))
+    }
+
+    fn receive_mss(&self) -> u16 {
+        self.device
+            .mtu()
+            .saturating_sub(IPV4_MIN_HEADER_LEN + TCP_MIN_HEADER_LEN)
+            .min(usize::from(TCP_MAX_MSS))
+            .max(1) as u16
+    }
+
+    fn build_syn_ack(&self, listener: &TcpListener, connection: &TcpConnectionState) -> Vec<u8> {
+        let mss = self.receive_mss().to_be_bytes();
+        let options = [2, TCP_MSS_OPTION_LEN as u8, mss[0], mss[1]];
+        build_tcp_segment_with_options(
+            self.config.ip,
+            connection.remote.map_or(Ipv4Addr::ANY, |remote| remote.0),
+            listener.port,
+            connection.remote.map_or(0, |remote| remote.1),
+            connection.snd_nxt.wrapping_sub(1),
+            connection.rcv_nxt,
+            TCP_FLAG_SYN | TCP_FLAG_ACK,
+            TCP_WINDOW,
+            &options,
+            &[],
+        )
+    }
+
+    fn listener_reset(
+        &self,
+        local_port: u16,
+        remote_ip: Ipv4Addr,
+        remote_port: u16,
+        header: &TcpHeader,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        if header.has_flag(TCP_FLAG_ACK) {
+            build_tcp_segment(
+                self.config.ip,
+                remote_ip,
+                local_port,
+                remote_port,
+                header.ack,
+                0,
+                TCP_FLAG_RST,
+                0,
+                &[],
+            )
+        } else {
+            let mut consumed = payload.len() as u32;
+            if header.has_flag(TCP_FLAG_SYN) {
+                consumed = consumed.wrapping_add(1);
+            }
+            if header.has_flag(TCP_FLAG_FIN) {
+                consumed = consumed.wrapping_add(1);
+            }
+            build_tcp_segment(
+                self.config.ip,
+                remote_ip,
+                local_port,
+                remote_port,
+                0,
+                header.seq.wrapping_add(consumed),
+                TCP_FLAG_RST | TCP_FLAG_ACK,
+                0,
+                &[],
+            )
+        }
+    }
+
+    /// Demultiplex one segment that arrived on a listening port.
+    pub(super) fn handle_listener_segment(
+        &mut self,
+        listener: &mut TcpListener,
+        src: Ipv4Addr,
+        segment: &[u8],
+        header: &TcpHeader,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
+        let remote_port = header.src_port;
+
+        if let Some(handle) = listener.child(src, remote_port) {
+            let reply = self.process_connection(handle, src, segment, header, payload);
+            let closed = self
+                .tcp_sockets
+                .get(&handle)
+                .is_none_or(|connection| connection.state.state() == TcpState::Closed);
+            if closed {
+                // Do not return a dead connection from accept and let a new
+                // SYN from the same 4-tuple start a fresh handshake.
+                listener.remove_child(handle);
+            }
+            return reply;
+        }
+
+        if let Some(index) = listener.pending_index(src, remote_port) {
+            if header.has_flag(TCP_FLAG_RST) {
+                listener.pending.remove(index);
+                return None;
+            }
+            if header.has_flag(TCP_FLAG_SYN) && !header.has_flag(TCP_FLAG_ACK) {
+                let connection = &listener.pending[index].connection;
+                return Some(self.build_syn_ack(listener, connection));
+            }
+            if header.has_flag(TCP_FLAG_ACK) && !header.has_flag(TCP_FLAG_SYN) {
+                let connection = &listener.pending[index].connection;
+                if header.ack != connection.snd_nxt || header.seq != connection.rcv_nxt {
+                    return None;
+                }
+                if listener.accept.len() >= listener.backlog {
+                    listener.pending.remove(index);
+                    return Some(self.listener_reset(
+                        listener.port,
+                        src,
+                        remote_port,
+                        header,
+                        payload,
+                    ));
+                }
+                let Ok(handle) = self.allocate_handle() else {
+                    listener.pending.remove(index);
+                    return Some(self.listener_reset(
+                        listener.port,
+                        src,
+                        remote_port,
+                        header,
+                        payload,
+                    ));
+                };
+                let mut pending = listener.pending.remove(index);
+                if pending.connection.state.on_event(TcpEvent::Ack).is_err() {
+                    return None;
+                }
+                let remote = (pending.remote_ip, pending.remote_port);
+                self.tcp_sockets.insert(handle, pending.connection);
+                listener.add_child(handle, remote.0, remote.1);
+                listener.accept.push_back((handle, remote.0, remote.1));
+                if !payload.is_empty() || header.has_flag(TCP_FLAG_FIN) {
+                    return self.process_connection(handle, src, segment, header, payload);
+                }
+                return None;
+            }
+            return Some(self.listener_reset(listener.port, src, remote_port, header, payload));
+        }
+
+        if header.has_flag(TCP_FLAG_RST) {
+            return None;
+        }
+        if header.has_flag(TCP_FLAG_SYN) && !header.has_flag(TCP_FLAG_ACK) {
+            if !listener.has_room_for_syn() {
+                return Some(self.listener_reset(listener.port, src, remote_port, header, payload));
+            }
+            let iss = self.allocate_iss();
+            let mut connection = TcpConnectionState::new(listener.port);
+            connection.remote = Some((src, remote_port));
+            connection.snd_nxt = iss.wrapping_add(1);
+            connection.rcv_nxt = header.seq.wrapping_add(1);
+            connection.peer_mss = tcp_mss_option(segment, header).unwrap_or(TCP_DEFAULT_MSS);
+            connection.eof = false;
+            if connection.state.on_event(TcpEvent::PassiveOpen).is_err()
+                || connection.state.on_event(TcpEvent::Syn).is_err()
+            {
+                return None;
+            }
+            let reply = self.build_syn_ack(listener, &connection);
+            listener.pending.push(PendingOpen {
+                remote_ip: src,
+                remote_port,
+                connection,
+            });
+            return Some(reply);
+        }
+        Some(self.listener_reset(listener.port, src, remote_port, header, payload))
+    }
+}

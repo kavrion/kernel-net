@@ -12,8 +12,9 @@
 //!   table ([`arp`], [`tcp`], [`socket`]);
 //! - the netdevice trait, a loopback device and netlink headers ([`netdev`],
 //!   [`loopback`], [`netlink`]);
-//! - a minimal IPv4 stack with ARP, ICMP echo and UDP over a [`NetDevice`]
-//!   ([`stack`]).
+//! - a minimal IPv4 stack with ARP, ICMP echo, UDP and active/passive TCP
+//!   over a [`NetDevice`] ([`stack`]);
+//! - a pure DHCP client codec and state machine ([`dhcp`]).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
@@ -22,6 +23,7 @@ extern crate alloc;
 pub mod addr;
 pub mod arp;
 pub mod checksum;
+pub mod dhcp;
 pub mod ethernet;
 pub mod ipv4;
 pub mod loopback;
@@ -34,12 +36,16 @@ pub mod udp;
 
 pub use addr::{Ipv4Addr, MacAddr};
 pub use arp::{ArpCache, ArpOperation, ArpPacket};
+pub use dhcp::{
+    DhcpClient, DhcpClientState, DhcpEvent, DhcpHeader, DhcpLease, DhcpMessage, DhcpMessageType,
+    DhcpOptions,
+};
 pub use ethernet::{ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader};
 pub use ipv4::{IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, Ipv4Header};
 pub use loopback::LoopbackDevice;
 pub use netdev::{NetDevice, NetdevFlags};
 pub use netlink::{NlMsgFlags, NlMsgHeader};
 pub use socket::{AddressFamily, Socket, SocketAddr, SocketTable, SocketType};
-pub use stack::{NetConfig, NetStack};
+pub use stack::{NetConfig, NetStack, TcpAccepted};
 pub use tcp::{TcpConnection, TcpEvent, TcpHeader, TcpState};
 pub use udp::UdpHeader;

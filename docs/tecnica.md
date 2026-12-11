@@ -1,7 +1,8 @@
 # kernel-net — documentación técnica
 
-**Versión:** 0.3 · **Estado:** pila IPv4 mínima con ARP, ICMP echo, UDP y TCP
-cliente; 83 tests de host (49 unitarios y 34 de integración).
+**Versión:** 0.4 · **Estado:** pila IPv4 mínima con ARP, ICMP echo, UDP y TCP
+cliente/servidor pasivo, más un núcleo de cliente DHCP; 106 tests de host
+(49 unitarios y 57 de integración).
 
 ## 1. Arquitectura
 
@@ -12,18 +13,20 @@ los conecta sobre un `NetDevice`.
 kernel (syscall/fd/process)
   └── kernel::net        pila global, UdpSocket/TcpSocket, Pending::NetRead
         └── NetStack<VirtioNet>
-              ├── IPv4 + ICMP echo + UDP + TCP cliente
+              ├── IPv4 + ICMP echo + UDP + TCP activo/pasivo
               ├── ARP + Ethernet
               └── NetDevice  (kernel/src/virtio_net.rs, loopback en este crate)
 
 módulos independientes: addr, checksum, ethernet, arp, ipv4, udp, tcp,
-socket (SocketTable), netdev, loopback, netlink
+dhcp (códec/estado puro), socket (SocketTable), netdev, loopback, netlink
 ```
 
 `NetStack<D>` es el pipeline real: recibe frames de `D::recv` en `poll`, los
-clasifica por Ethernet/IPv4 y los entrega a ICMP, UDP o TCP; en transmisión
-construye ARP/IPv4/UDP/TCP y llama a `D::send`. No conoce procesos, scheduler
-ni syscalls: el bloqueo y la traducción a `poll` viven en `kernel`.
+clasifica por Ethernet/IPv4 y los entrega a ICMP, UDP o TCP (activo o pasivo);
+en transmisión construye ARP/IPv4/UDP/TCP y llama a `D::send`. No conoce
+procesos, scheduler ni syscalls: el bloqueo y la traducción a `poll` viven en
+`kernel`. El cliente DHCP no está conectado al pipeline: es lógica pura que el
+llamador alimenta con payloads UDP.
 
 `SocketTable` no participa en `NetStack`: sigue siendo una tabla de descriptores
 independiente para experimentos y tests. La integración con descriptores Linux
@@ -40,8 +43,11 @@ la hace `kernel::net` con sus propios puertos UDP/TCP y `FdObject::Socket`.
 | `ipv4` | Cabecera IPv4, longitudes, checksum y detección de fragmentos |
 | `udp` | Cabecera UDP de 8 bytes |
 | `tcp` | Cabecera TCP, estados y eventos |
-| `stack` | Pila IPv4/ARP/ICMP/UDP/TCP sobre `NetDevice` |
-| `stack/tcp` | Estado por puerto, demultiplexado, handshake y checksum TCP |
+| `dhcp` | Cabecera BOOTP/DHCP, opciones, tipos y máquina de estados del cliente |
+| `stack` | Pila IPv4/ARP/ICMP/UDP/TCP (activo y pasivo) sobre `NetDevice` |
+| `stack/tcp` | Estado por conexión, demultiplexado, handshake y cierre TCP |
+| `stack/tcp/segment` | Constructores de segmento, MSS, checksum y secuencias |
+| `stack/tcp/server` | Listeners, `SYN_RECEIVED`, backlogs y handles aceptados |
 | `socket` | Trait `Socket`, direcciones y tabla de descriptores |
 | `netdev` | Trait `NetDevice` y flags `IFF_*` |
 | `loopback` | Interfaz `lo` en memoria |
@@ -144,10 +150,12 @@ La máquina de estados cubre:
 - `Rst` cierra desde cualquier estado;
 - timeouts desde `SynSent`, `SynRecv`, `FinWait1`, `FinWait2` y `TimeWait`.
 
-La pila solo usa la apertura activa y el cierre activo/pasivo. `TcpConnection`
-solo guarda el estado actual; los números de secuencia, el MSS del peer y la
-cola de recepción viven en `stack/tcp.rs`. Cualquier pareja estado/evento no
-contemplada devuelve `KernelError::Abi(EPROTO)`.
+La pila usa la apertura activa para `tcp_connect` y la pasiva para
+`tcp_listen`/`tcp_accept`; el cierre activo/pasivo y el simultáneo comparten la
+misma tabla. `TcpConnection` solo guarda el estado actual; los números de
+secuencia, el MSS del peer, el puerto local de la conexión y la cola de
+recepción viven en `stack/tcp.rs`. Cualquier pareja estado/evento no contemplada
+devuelve `KernelError::Abi(EPROTO)`.
 
 ## 8. Pila IPv4 (`NetStack<D>`)
 
@@ -226,6 +234,68 @@ Constantes relevantes:
 | `TCP_WINDOW` | 65535 | ventana anunciada fija |
 | `TCP_DEFAULT_MSS` | 536 | MSS sin opción del peer |
 | `TCP_MAX_MSS` | 1460 | tope de payload TCP |
+| `TCP_DEFAULT_BACKLOG` | 8 | backlog de `tcp_listen` |
+| `TCP_MAX_BACKLOG` | 64 | tope de las colas de un listener |
+
+### 8.4 TCP servidor (`listen`/`accept`)
+
+- `tcp_listen(port)` y `tcp_listen_with_backlog(port, backlog)` reservan un
+  listener; un puerto 0, `backlog = 0`, un socket cliente ya enlazado o un
+  listener existente devuelven `InvalidArgument`/`EADDRINUSE`. `backlog` se
+  recorta a `TCP_MAX_BACKLOG` y acota por separado la cola de `SYN_RECEIVED` y
+  la de conexiones completadas.
+- Un `SYN` sin `ACK` crea una entrada pendiente, elige una ISN incremental y
+  responde `SYN|ACK` con ventana fija y opción MSS igual al MSS de recepción
+  (`mtu - 40`, máximo 1460). Un `SYN` retransmitido reenvía el mismo `SYN|ACK`
+  sin duplicar la entrada.
+- El tercer `ACK` debe cumplir `ack == snd_nxt` y `seq == rcv_nxt`. Al
+  completarse, se reserva un handle efímero (sin colisionar con
+  `tcp_sockets` ni con listeners), la conexión se inserta en la tabla con
+  `local_port = puerto de escucha` y se encola para `tcp_accept`.
+- `tcp_accept(port)` devuelve `Option<TcpAccepted>` con `handle`, `remote_ip` y
+  `remote_port`; `None` si no hay handshakes completos y `InvalidArgument` si
+  el puerto no es un listener. Los pendientes a medias no se aceptan.
+- Los segmentos posteriores se demultiplexan por `(puerto de escucha, IP
+  remota, puerto remoto)` hacia el handle correspondiente y reutilizan la
+  misma lógica de datos/FIN/RST que el cliente. Los `ACK` de salida usan el
+  puerto de escucha como origen; `tcp_send`, `tcp_recv`, `tcp_close` y las
+  consultas de readiness operan sobre el handle.
+- Al llenarse el backlog se rechaza un `SYN` con `RST|ACK`; un segmento
+  extraño dirigido al listener recibe `RST` (o `RST|ACK` si no traía `ACK`),
+  mientras que un `RST` suelto se ignora. Un `RST` sobre una conexión hija la
+  cierra, marca EOF, la saca de la cola de aceptación y libera el mapeo por
+  4-tupla para permitir un handshake nuevo desde el mismo cliente; el handle
+  antiguo sigue existiendo hasta `tcp_unbind`.
+- `tcp_unlisten(port)` elimina el listener, sus pendientes y todas sus
+  conexiones hijas. `tcp_unbind(handle)` libera una conexión aceptada (y su
+  entrada en las colas del listener); `tcp_unbind` sobre un puerto de escucha
+  equivale a `tcp_unlisten`. No hay timers, SYN cookies ni `TIME_WAIT`
+  temporizado.
+
+### 8.5 Cliente DHCP
+
+`dhcp` es un módulo puro, sin sockets ni temporizadores:
+
+- `DhcpHeader` son 236 bytes (`op`, `htype`, `hlen`, `xid`, direcciones,
+  `chaddr[16]`, ...); `DhcpMessage::parse` exige 240 bytes mínimos, valida el
+  magic cookie `99.130.83.99` y parsea las opciones.
+- Opciones soportadas: tipo de mensaje (53), server id (54), IP pedida (50),
+  máscara (1), router (3), DNS (6) y lease time (51). Las longitudes conocidas
+  se validan de forma estricta; las desconocidas se saltan. `PAD` (0) se
+  ignora y `END` (255) termina; un flujo que acaba justo en un límite sin
+  `END` se acepta. Un tipo de mensaje desconocido deja `message_type = None`.
+- Solo se conserva el primer router y el primer DNS de listas con varias
+  direcciones. `DhcpMessage::encode` produce cabecera + cookie + opciones +
+  `END`; `write_to` rechaza buffers cortos.
+- `DhcpClient` implementa `Init -> Selecting -> Requesting -> Bound`:
+  `start(xid)` emite DISCOVER, `on_packet` valida `BOOTREPLY`, Ethernet
+  (`htype=1`, `hlen=6`), `xid` y `chaddr`, acepta OFFER (con `yiaddr` y server
+  id) y pasa a `Requesting`; `request()` emite REQUEST con la IP pedida y el
+  server id; ACK crea `DhcpLease` (`ip`, máscara, router, DNS, lease, server
+  id) y pasa a `Bound`; NAK vuelve a `Init`. Paquetes de otra transacción o
+  estado devuelven `Ignored`; un payload malformado devuelve error.
+- Sin renovación/rebinding, sin relay ni servidor DHCP, y sin aplicar la lease
+  a `NetConfig`: eso queda para `kernel` (arranque y timers).
 
 ## 9. Sockets, netdevice y loopback
 
@@ -263,7 +333,9 @@ Integración real:
   del puerto en `Drop`.
 - Las syscalls 41-53 (`socket`, `bind`, `connect`, `sendto`, `recvfrom`,
   `shutdown`, `getsockname`, `getpeername`) usan `FdObject::Socket`; `accept`,
-  `listen`, `sendmsg`, `recvmsg` y `socketpair` devuelven `EOPNOTSUPP`.
+  `listen`, `sendmsg`, `recvmsg` y `socketpair` devuelven `EOPNOTSUPP`. Este
+  crate ya ofrece `tcp_listen`/`tcp_accept`, pero cablear las syscalls, los
+  handles y las wait queues corresponde a `kernel`.
 - `recv`/`read` bloquean con `Pending::NetRead`; `send`/`write` no bloquean y
   `poll`/`epoll` se despiertan con `wake_net_waiters` cuando un `poll` de la
   pila procesa una trama. `kernel` drena la NIC desde el timer, la salida de
@@ -290,6 +362,7 @@ implementados ni registro de netlink en el kernel.
 | `ipv4` | 6 | versión/IHL/longitudes, checksum, fragmentos |
 | `udp` | 3 | roundtrip y longitudes inválidas |
 | `tcp` | 8 | apertura/cierre activo y pasivo, `EPROTO`, cabecera |
+| `dhcp` | 11 | códec, opciones, OFFER/REQUEST/ACK/NAK, mala longitud y estados |
 | `socket` | 3 | alta/baja de descriptores, `EMFILE`, `EBADF` |
 | `netdev` | 1 | flags y valores Linux |
 | `loopback` | 5 | MTU, roundtrip, cola, down, límite |
@@ -297,21 +370,30 @@ implementados ni registro de netlink en el kernel.
 | `tests/stack.rs` | 16 | ARP, ICMP, UDP, puertos, colas y acceso a la pila |
 | `tests/stack_ipv4.rs` | 7 | IPv4, checksum, broadcast/gateway y descarte |
 | `tests/tcp_stack.rs` | 11 | handshake, datos, MSS, FIN/RST, checksum y límites |
-| **Total** | **83** | 49 unitarios + 34 de integración |
+| `tests/tcp_server.rs` | 12 | listen/accept, SYN_RECEIVED, datos, FIN/RST, backlog y handles |
+| `tests/dhcp.rs` | 11 | DISCOVER/OFFER/REQUEST/ACK/NAK, opciones, cotas y estados |
+| **Total** | **106** | 49 unitarios + 57 de integración |
 
-Los unitarios viven en `#[cfg(test)] mod tests` dentro de cada módulo. Los de
-integración usan `tests/support/mod.rs` como `NetDevice` fake y no requieren
-hardware ni red real.
+Los unitarios viven en `#[cfg(test)] mod tests` dentro de cada módulo. La
+integración de la pila usa `tests/support/mod.rs` como `NetDevice` fake y no
+requiere hardware ni red real; `tests/dhcp.rs` prueba el códec/estado puro con
+helpers propios.
 
 ## 12. Limitaciones
 
-- Una sola interfaz y configuración estática; sin rutas ni DHCP/DNS resuelto.
+- Una sola interfaz y configuración estática; sin rutas ni DHCP/DNS aplicado.
+  El módulo `dhcp` solo calcula el estado/lease, no modifica `NetConfig`.
 - Sin reensamblado de fragmentos IPv4; los fragmentos se descartan.
 - ICMP solo echo reply; sin errores ICMP.
 - UDP sin checksum de salida; cola acotada con descarte del más antiguo.
-- TCP solo cliente: sin `listen`/`accept`, retransmisión, RTO, temporizadores,
-  ventana dinámica ni reensamblado fuera de orden. Un `send` acepta un MSS.
-- Sin IPv6, NAT, netfilter, DHCP, DNS ni TLS (parte de userland o fuera de v1).
+- TCP activo y pasivo (`listen`/`accept`), pero sin retransmisión, RTO,
+  temporizadores, ventana dinámica ni reensamblado fuera de orden. Un `send`
+  acepta un MSS. El backlog es fijo por listener, no hay SYN cookies y no hay
+  `TIME_WAIT` temporizado.
+- DHCP solo cliente (DISCOVER/OFFER/REQUEST/ACK/NAK); sin renovación,
+  rebinding, relay, servidor ni timers.
+- Sin IPv6, NAT, netfilter, DNS aplicado ni TLS (parte de userland o fuera de
+  v1).
 - netlink solo define cabeceras y validación; sin familias registradas.
 
 ## 13. Dependencias y seguridad
