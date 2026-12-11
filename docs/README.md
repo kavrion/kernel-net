@@ -251,4 +251,4 @@ Al cambiar este repo:
 5. Mantén la regla de capas: protocolos puros arriba, `NetDevice` como seam de
    hardware y nada de syscalls ni wait queues en este crate.
 
-Licencia: GPL-3.0-or-later. Copyright (C) 2026 xscriptor.
+Licencia: doble GPL-3.0-or-later o comercial Kavrion - X - Xscriptor. Copyright (C) 2026 Kavrion - X - Xscriptor.
