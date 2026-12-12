@@ -1,0 +1,63 @@
+# Tests, límites y seguridad
+
+Parte de la [documentación técnica](../tecnica.md) de kernel-net.
+
+## 11. Tests
+
+| Módulo o archivo | Tests | Cubre |
+|---|---:|---|
+| `addr` | 5 | parseo/Display IPv4 y MAC, clasificación, casos inválidos |
+| `checksum` | 4 | vector conocido, corrupción, longitud impar, degenerados |
+| `ethernet` | 3 | roundtrip, buffers cortos, layout |
+| `arp` | 6 | caché, expiración, capacidad, paquete, layout |
+| `ipv4` | 6 | versión/IHL/longitudes, checksum, fragmentos |
+| `udp` | 3 | roundtrip y longitudes inválidas |
+| `tcp` | 8 | apertura/cierre activo y pasivo, `EPROTO`, cabecera |
+| `dhcp` | 11 | códec, opciones, OFFER/REQUEST/ACK/NAK, mala longitud y estados |
+| `socket` | 3 | alta/baja de descriptores, `EMFILE`, `EBADF` |
+| `netdev` | 1 | flags y valores Linux |
+| `loopback` | 5 | MTU, roundtrip, cola, down, límite |
+| `netlink` | 5 | longitudes, alineación, atributos |
+| `tests/stack.rs` | 16 | ARP, ICMP, UDP, puertos, colas y acceso a la pila |
+| `tests/stack_ipv4.rs` | 7 | IPv4, checksum, broadcast/gateway y descarte |
+| `tests/tcp_stack.rs` | 11 | handshake, datos, MSS, FIN/RST, checksum y límites |
+| `tests/tcp_server.rs` | 12 | listen/accept, SYN_RECEIVED, datos, FIN/RST, backlog y handles |
+| `tests/dhcp.rs` | 11 | DISCOVER/OFFER/REQUEST/ACK/NAK, opciones, cotas y estados |
+| **Total** | **106** | 49 unitarios + 57 de integración |
+
+Los unitarios viven en `#[cfg(test)] mod tests` dentro de cada módulo. La
+integración de la pila usa `tests/support/mod.rs` como `NetDevice` fake y no
+requiere hardware ni red real; `tests/dhcp.rs` prueba el códec/estado puro con
+helpers propios.
+
+## 12. Limitaciones
+
+- Una sola interfaz y configuración estática; sin rutas ni DHCP/DNS aplicado.
+  El módulo `dhcp` solo calcula el estado/lease, no modifica `NetConfig`.
+- Sin reensamblado de fragmentos IPv4; los fragmentos se descartan.
+- ICMP solo echo reply; sin errores ICMP.
+- UDP sin checksum de salida; cola acotada con descarte del más antiguo.
+- TCP activo y pasivo (`listen`/`accept`), pero sin retransmisión, RTO,
+  temporizadores, ventana dinámica ni reensamblado fuera de orden. Un `send`
+  acepta un MSS. El backlog es fijo por listener, no hay SYN cookies y no hay
+  `TIME_WAIT` temporizado.
+- DHCP solo cliente (DISCOVER/OFFER/REQUEST/ACK/NAK); sin renovación,
+  rebinding, relay, servidor ni timers.
+- Sin IPv6, NAT, netfilter, DNS aplicado ni TLS (parte de userland o fuera de
+  v1).
+- netlink solo define cabeceras y validación; sin familias registradas.
+
+## 13. Dependencias y seguridad
+
+```text
+kernel-net -> kernel-abi, kernel-core
+```
+
+- Sin crates externos.
+- `#![forbid(unsafe_code)]`: no hay `unsafe` en el crate.
+- Errores tipados (`KernelError`) y `errno` de `kernel-abi`; no se define una
+  tabla de syscalls aquí.
+- Los buffers son del llamador; los parsers validan longitudes antes de cortar
+  y devuelven `InvalidArgument`/`Corrupted`/`NotSupported` según el caso.
+- La pila copia los payloads a `Vec` en recepción y los encola con límites
+  explícitos; no mantiene referencias al buffer del dispositivo.
