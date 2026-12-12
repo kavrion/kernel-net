@@ -4,16 +4,17 @@ Esta carpeta documenta `kernel-net`, la pila IPv4 y los módulos de red del
 kernel: direcciones, checksum, cabeceras Ethernet/ARP/IPv4/UDP/TCP, caché ARP,
 máquina de estados TCP (cliente y servidor pasivo), `NetStack<D>`, tabla de
 sockets, trait de netdevice, loopback, cabeceras netlink y el códec/estado del
-cliente DHCP. El índice no repite el diseño de `tecnica.md` ni el árbol de
-`estructura.md`; sirve para localizar el módulo, la sección y la prueba de cada
-cambio.
+cliente DHCP. El índice no repite el diseño de las páginas de `tecnica/` ni el
+árbol de `estructura.md`; sirve para localizar el módulo, la sección y la prueba
+de cada cambio.
 
 ## Qué es esta carpeta y cómo usarla
 
 `docs/` separa tres responsabilidades:
 
-- `tecnica.md`: arquitectura por capas, formatos, API de la pila, TCP y
-  limitaciones.
+- `tecnica.md`: índice de las páginas técnicas y regla de lectura.
+- `tecnica/`: arquitectura/formatos, Ethernet/ARP/IPv4, UDP/TCP, pila/DHCP,
+  sockets/netdevice/netlink y tests/límites/seguridad.
 - `estructura.md`: organización de `src/`, mapa de módulos, dónde añadir
   protocolos, sockets o tests y qué no debe entrar.
 - `README.md` (este archivo): portal de navegación y mapa por tareas.
@@ -22,12 +23,12 @@ Rutas de lectura recomendadas:
 
 | Perfil | Orden |
 |---|---|
-| Consumir la API desde `kernel` | `../README.md` → `tecnica.md` §1-§2 → módulo concreto |
-| Añadir un protocolo | `estructura.md` §4 «Un protocolo nuevo» → `tecnica.md` §5-§8 |
-| Trabajar en UDP o TCP | `tecnica.md` §8 «Pila IPv4» → `../src/stack.rs` y `../src/stack/tcp/` |
-| Añadir o cambiar DHCP | `tecnica.md` §8.5 → `../src/dhcp.rs`, `../tests/dhcp.rs` |
-| Integrar un driver de red | `estructura.md` §4 «Un `NetDevice` nuevo» → `tecnica.md` §9 |
-| Revisar límites | `tecnica.md` §12 → `estructura.md` «Qué no debe entrar» |
+| Consumir la API desde `kernel` | [`01-proposito.md`](01-proposito.md) → [`tecnica/01-arquitectura-formatos.md`](tecnica/01-arquitectura-formatos.md) §1-§2 → módulo concreto |
+| Añadir un protocolo | `estructura.md` §4 «Un protocolo nuevo» → [`tecnica/02-ethernet-arp-ipv4.md`](tecnica/02-ethernet-arp-ipv4.md) §5-§6, [`tecnica/03-udp-tcp.md`](tecnica/03-udp-tcp.md) §7 y [`tecnica/04-stack-dhcp.md`](tecnica/04-stack-dhcp.md) §8 |
+| Trabajar en UDP o TCP | [`tecnica/03-udp-tcp.md`](tecnica/03-udp-tcp.md) §7 y [`tecnica/04-stack-dhcp.md`](tecnica/04-stack-dhcp.md) §8 «Pila IPv4» → `../src/stack.rs` y `../src/stack/tcp/` |
+| Añadir o cambiar DHCP | [`tecnica/04-stack-dhcp.md#85-cliente-dhcp`](tecnica/04-stack-dhcp.md#85-cliente-dhcp) §8.5 → `../src/dhcp.rs`, `../tests/dhcp.rs` |
+| Integrar un driver de red | `estructura.md` §4 «Un `NetDevice` nuevo» → [`tecnica/05-sockets-netdev-netlink.md`](tecnica/05-sockets-netdev-netlink.md) §9 |
+| Revisar límites | [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-limites-seguridad.md) §12 → `estructura.md` «Qué no debe entrar» |
 
 Convenciones: documentación en español; identificadores y comentarios técnicos
 en inglés; `#![forbid(unsafe_code)]`; sin crates externos ni estado global
@@ -37,8 +38,14 @@ mutable.
 
 | Documento | Propósito | Contenido | Cuándo usarlo | Secciones clave |
 |---|---|---|---|---|
-| [`../README.md`](../README.md) | Resumen del crate | Propósito, capa, interfaz pública, estado, comandos y próximos pasos | Primera consulta o para ver la API exportada | Interfaz pública, Estado, Cómo probar |
-| [`tecnica.md`](tecnica.md) | Diseño técnico | Arquitectura, direcciones, checksum, Ethernet/ARP, IPv4/ICMP, UDP/TCP, pila, sockets/netdevice, netlink, tests y límites | Antes de implementar o revisar un protocolo o la pila | §3 Direcciones, §4 Checksum, §5 Ethernet/ARP, §6 IPv4/ICMP, §7 UDP/TCP, §8 Pila IPv4, §9 Sockets/netdevice, §10 netlink, §11 Tests, §12 Limitaciones |
+| [`../README.md`](../README.md) | Índice del repositorio | Enlaces a las páginas de `docs/` | Primera lectura | Enlaces |
+| [`tecnica.md`](tecnica.md) | Índice técnico | Tabla de páginas, regla de lectura y navegación | Para elegir la página del tema | Tabla de páginas |
+| [`tecnica/01-arquitectura-formatos.md`](tecnica/01-arquitectura-formatos.md) | Arquitectura y base | Arquitectura, módulos, direcciones y checksum | Antes de tocar un parser o una dirección | §1-§4 |
+| [`tecnica/02-ethernet-arp-ipv4.md`](tecnica/02-ethernet-arp-ipv4.md) | Enlace y red | Ethernet, ARP, caché ARP, IPv4 e ICMP | Antes de cambiar el enlace o IPv4 | §5-§6 |
+| [`tecnica/03-udp-tcp.md`](tecnica/03-udp-tcp.md) | Transporte | Cabeceras UDP/TCP y máquina de estados | Antes de tocar un estado o un checksum de transporte | §7 |
+| [`tecnica/04-stack-dhcp.md`](tecnica/04-stack-dhcp.md) | Pila y DHCP | `poll`, ARP, UDP, TCP cliente/servidor y cliente DHCP | Antes de cambiar la API de `NetStack` o DHCP | §8 |
+| [`tecnica/05-sockets-netdev-netlink.md`](tecnica/05-sockets-netdev-netlink.md) | Interfaces | Sockets, `NetDevice`, loopback, integración con `kernel` y netlink | Antes de añadir un `NetDevice` o una familia netlink | §9-§10 |
+| [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-limites-seguridad.md) | Calidad | Tests, limitaciones, dependencias y seguridad | Antes de añadir tests o revisar límites | §11-§13 |
 | [`estructura.md`](estructura.md) | Organización del crate | Árbol, responsabilidad por archivo, mapa de módulos, dónde añadir código, tests y qué no debe entrar | Antes de añadir un módulo o un test | Árbol, Mapa de módulos, Dónde añadir código nuevo, Qué no debe entrar, Límites y convenciones |
 | `README.md` | Portal de navegación | Inventario, tareas, módulos, contratos, tests y deuda | Para orientarse rápido | Este documento |
 
@@ -46,23 +53,36 @@ Referencias primarias fuera de `docs/`:
 [`../src/lib.rs`](../src/lib.rs) (módulos y re-exports),
 [`../Cargo.toml`](../Cargo.toml) (dependencias) y los módulos de `../src/`.
 
+## Páginas del README raíz
+
+El README raíz es un índice breve. El contenido que alojaba está en:
+
+| Página | Contenido |
+|---|---|
+| [`01-proposito.md`](01-proposito.md) | Propósito, alcance y capa de dependencias. |
+| [`02-interfaz-publica.md`](02-interfaz-publica.md) | API pública por módulo y constantes de la pila. |
+| [`03-estado.md`](03-estado.md) | Estado de cada protocolo y de la pila. |
+| [`04-build-y-testing.md`](04-build-y-testing.md) | Comandos de test y smokes de red. |
+| [`05-roadmap.md`](05-roadmap.md) | Próximos pasos de TCP, DHCP, IPv6 y fuzzing. |
+| [`06-licencia-y-referencias.md`](06-licencia-y-referencias.md) | Documentación relacionada, licencia y workspace. |
+
 ## Mapa orientado a tareas
 
 | Quiero... | Documento y sección | Código | Verificación |
 |---|---|---|---|
 | Añadir un protocolo (IGMP, ...) | `estructura.md` «Un protocolo nuevo» | `../src/ipv4.rs` (constantes y despacho); módulo nuevo `src/<protocolo>.rs` | Tests del módulo y de la pila; `cargo test -p kernel-net` |
-| Cambiar checksum UDP/TCP | `tecnica.md` §4 y §7 | `../src/checksum.rs`, `../src/udp.rs`, `../src/stack.rs`, `../src/stack/tcp.rs` | `checksum::tests`, `udp::tests`, `tests/tcp_stack.rs` |
-| Parsear una cabecera IPv4 | `tecnica.md` §6 | `../src/ipv4.rs` (`Ipv4Header::parse`, `verify_header_checksum`) | `ipv4::tests` |
-| Detectar o reensamblar fragmentos | `tecnica.md` §6 | `../src/ipv4.rs` (`is_fragment`); la pila descarta fragmentos | `ipv4::tests`, `tests/stack_ipv4.rs` |
-| Implementar o cambiar ARP | `tecnica.md` §5 y §8 | `../src/arp.rs`, `../src/stack.rs` (`arp_resolve`, `send_arp_request`) | `arp::tests`, `tests/stack.rs` |
-| Entender `NetStack` o `poll` | `tecnica.md` §8 | `../src/stack.rs` (`NetStack`, `NetConfig`, `poll`) | `tests/stack.rs`, `tests/stack_ipv4.rs` |
-| Trabajar en TCP (cliente o servidor) | `tecnica.md` §7, §8.3 y §8.4 | `../src/tcp.rs`, `../src/stack/tcp.rs`, `../src/stack/tcp/{segment,server}.rs` | `tcp::tests`, `tests/tcp_stack.rs`, `tests/tcp_server.rs` |
-| Añadir o cambiar UDP | `tecnica.md` §7 y §8 | `../src/udp.rs`, `../src/stack.rs` (`udp_*`) | `udp::tests`, `tests/stack.rs` |
+| Cambiar checksum UDP/TCP | [`tecnica/01-arquitectura-formatos.md`](tecnica/01-arquitectura-formatos.md) §4 y [`tecnica/03-udp-tcp.md`](tecnica/03-udp-tcp.md) §7 | `../src/checksum.rs`, `../src/udp.rs`, `../src/stack.rs`, `../src/stack/tcp.rs` | `checksum::tests`, `udp::tests`, `tests/tcp_stack.rs` |
+| Parsear una cabecera IPv4 | [`tecnica/02-ethernet-arp-ipv4.md`](tecnica/02-ethernet-arp-ipv4.md) §6 | `../src/ipv4.rs` (`Ipv4Header::parse`, `verify_header_checksum`) | `ipv4::tests` |
+| Detectar o reensamblar fragmentos | [`tecnica/02-ethernet-arp-ipv4.md`](tecnica/02-ethernet-arp-ipv4.md) §6 | `../src/ipv4.rs` (`is_fragment`); la pila descarta fragmentos | `ipv4::tests`, `tests/stack_ipv4.rs` |
+| Implementar o cambiar ARP | [`tecnica/02-ethernet-arp-ipv4.md`](tecnica/02-ethernet-arp-ipv4.md) §5 y [`tecnica/04-stack-dhcp.md`](tecnica/04-stack-dhcp.md) §8.1 | `../src/arp.rs`, `../src/stack.rs` (`arp_resolve`, `send_arp_request`) | `arp::tests`, `tests/stack.rs` |
+| Entender `NetStack` o `poll` | [`tecnica/04-stack-dhcp.md#81-poll-y-arp`](tecnica/04-stack-dhcp.md#81-poll-y-arp) §8 | `../src/stack.rs` (`NetStack`, `NetConfig`, `poll`) | `tests/stack.rs`, `tests/stack_ipv4.rs` |
+| Trabajar en TCP (cliente o servidor) | [`tecnica/03-udp-tcp.md`](tecnica/03-udp-tcp.md) §7, [`tecnica/04-stack-dhcp.md`](tecnica/04-stack-dhcp.md) §8.3-§8.4 | `../src/tcp.rs`, `../src/stack/tcp.rs`, `../src/stack/tcp/{segment,server}.rs` | `tcp::tests`, `tests/tcp_stack.rs`, `tests/tcp_server.rs` |
+| Añadir o cambiar UDP | [`tecnica/03-udp-tcp.md`](tecnica/03-udp-tcp.md) §7 y [`tecnica/04-stack-dhcp.md#82-udp`](tecnica/04-stack-dhcp.md#82-udp) §8.2 | `../src/udp.rs`, `../src/stack.rs` (`udp_*`) | `udp::tests`, `tests/stack.rs` |
 | Integrar un `NetDevice` real | `estructura.md` «Un `NetDevice` nuevo» | `../src/netdev.rs` (`NetDevice`); el driver se compone en `kernel` | `netdev::tests`; smokes `net`/`tcp` |
 | Añadir una familia netlink | `estructura.md` «Una familia netlink» | `../src/netlink.rs` | `netlink::tests` |
-| Añadir flags de interfaz | `tecnica.md` §9 | `../src/netdev.rs` (`NetdevFlags`) | `netdev::tests` |
-| Parsear IPv4 o MAC | `tecnica.md` §3 | `../src/addr.rs` (`Ipv4Addr`, `MacAddr`) | `addr::tests` |
-| Entender la máquina de estados TCP | `tecnica.md` §7 | `../src/tcp.rs` (`TcpState`, `TcpEvent`, `TcpConnection`) | `tcp::tests` |
+| Añadir flags de interfaz | [`tecnica/05-sockets-netdev-netlink.md`](tecnica/05-sockets-netdev-netlink.md) §9 | `../src/netdev.rs` (`NetdevFlags`) | `netdev::tests` |
+| Parsear IPv4 o MAC | [`tecnica/01-arquitectura-formatos.md#3-direcciones`](tecnica/01-arquitectura-formatos.md#3-direcciones) §3 | `../src/addr.rs` (`Ipv4Addr`, `MacAddr`) | `addr::tests` |
+| Entender la máquina de estados TCP | [`tecnica/03-udp-tcp.md`](tecnica/03-udp-tcp.md) §7 | `../src/tcp.rs` (`TcpState`, `TcpEvent`, `TcpConnection`) | `tcp::tests` |
 | Añadir fuzzing de parsers | `estructura.md` «Dónde van los tests» | Parsers de `../src/arp.rs`, `ipv4.rs`, `tcp.rs` | Infraestructura del workspace; no hay fuzz local todavía |
 
 ## Mapa de módulos
@@ -144,9 +164,9 @@ Integración con `kernel`:
   `kernel/src/net.rs` construye `NetStack<VirtioNet>` con la configuración de
   QEMU user-mode.
 - La pila expone `listen`/`accept` no bloqueantes, pero no tiene
-  retransmisión, RTT, temporizadores ni ventana dinámica. `kernel` mantiene
-  todavía las syscalls 41-53 sin `listen`/`accept`; cablearlas, el bloqueo y
-  las wait queues son trabajo de `kernel`, no de este crate. La aplicación de
+  retransmisión, RTT, temporizadores ni ventana dinámica. `kernel` ya cablea
+  `listen`/`accept`/`accept4` y `Pending::NetAccept`; la deuda de este crate es
+  retransmisión, ventana y temporizadores. La aplicación de
   DHCP al arranque y sus temporizadores tampoco están aquí.
 
 Reglas de dependencia:
@@ -217,8 +237,8 @@ Deuda y próximos pasos coherentes con F3.3:
 
 1. TCP completo: retransmisión con RTO/backoff, temporizadores, ventana
    dinámica y reensamblado de segmentos fuera de orden.
-2. Cablear `listen`/`accept` en `kernel`: syscalls, `FdObject::Socket`, wait
-   queues y traducción de handles a descriptores.
+2. Mantener/documentar `listen`/`accept` en `kernel` (ya cableados): syscalls,
+   `FdObject::Socket`, wait queues y handles a descriptores.
 3. Checksum UDP de salida y reensamblado de fragmentos IPv4.
 4. Aplicación de DHCP/DNS al arranque, temporizadores de descubrimiento y
    renovación, e interfaz múltiple con rutas.
@@ -230,8 +250,13 @@ siendo trabajo de userland sobre esta pila.
 
 ## Documentos relacionados y mantenimiento
 
-- [`../README.md`](../README.md): resumen, API y comandos.
-- [`tecnica.md`](tecnica.md): diseño, formatos y limitaciones.
+- [`../README.md`](../README.md): índice del repositorio y enlaces a `docs/`.
+- [`tecnica.md`](tecnica.md): índice de las páginas técnicas y regla de lectura.
+- Páginas técnicas: [`01`](tecnica/01-arquitectura-formatos.md),
+  [`02`](tecnica/02-ethernet-arp-ipv4.md), [`03`](tecnica/03-udp-tcp.md),
+  [`04`](tecnica/04-stack-dhcp.md),
+  [`05`](tecnica/05-sockets-netdev-netlink.md) y
+  [`06`](tecnica/06-tests-limites-seguridad.md).
 - [`estructura.md`](estructura.md): árbol, módulos y reglas de dependencia.
 - En el workspace, `repos/kernel-tests/qemu/README.md` documenta los smokes
   existentes y sus variables; `repos/kernel/docs/tecnica/06-virtio.md` describe
@@ -244,10 +269,11 @@ Al cambiar este repo:
    `estructura.md`.
 2. Si añades tests, actualiza el recuento y la columna de verificación; el
    número vigente se obtiene de los `#[test]` de `src/` y `tests/`.
-3. Si cambias la API de `NetStack`, actualiza `tecnica.md` §8 y la tabla de
-   interfaz pública de `../README.md`.
-4. No dupliques el diseño de `tecnica.md`; enlaza la sección concreta y verifica
-   los enlaces a `../src/`.
+3. Si cambias la API de `NetStack`, actualiza
+   [`tecnica/04-stack-dhcp.md`](tecnica/04-stack-dhcp.md) §8 y la tabla de
+   interfaz pública de `02-interfaz-publica.md`.
+4. No dupliques el diseño de `tecnica/`; enlaza la página y la sección concretas
+   y verifica los enlaces a `../src/`.
 5. Mantén la regla de capas: protocolos puros arriba, `NetDevice` como seam de
    hardware y nada de syscalls ni wait queues en este crate.
 

@@ -7,7 +7,7 @@ kernel-net/
 ├── Cargo.toml            # crate no_std; deps kernel-abi y kernel-core
 ├── LICENSE
 ├── NOTICE
-├── README.md             # propósito, API y estado
+├── README.md             # índice de documentación
 ├── rust-toolchain.toml   # toolchain del workspace (1.100.0)
 ├── src/
 │   ├── lib.rs            # módulos, docs de crate y reexports
@@ -39,7 +39,15 @@ kernel-net/
 │   └── dhcp.rs           # códec, opciones y estados DISCOVER/OFFER/REQUEST/ACK
 └── docs/
     ├── README.md         # índice y estado
-    ├── tecnica.md        # diseño y limitaciones
+    ├── 01-proposito.md ... 06-licencia-y-referencias.md  # páginas del README raíz
+    ├── tecnica.md        # índice de la documentación técnica
+    ├── tecnica/
+    │   ├── 01-arquitectura-formatos.md
+    │   ├── 02-ethernet-arp-ipv4.md
+    │   ├── 03-udp-tcp.md
+    │   ├── 04-stack-dhcp.md
+    │   ├── 05-sockets-netdev-netlink.md
+    │   └── 06-tests-limites-seguridad.md
     └── estructura.md     # este documento
 ```
 
@@ -76,9 +84,10 @@ helpers propios y no necesita red.
 | `tests/tcp_stack.rs` | Integración del cliente TCP: handshake, datos, MSS, FIN/RST y checksum |
 | `tests/tcp_server.rs` | Integración del servidor TCP: listen/accept, SYN_RECV, datos, FIN/RST, backlog y handles |
 | `tests/dhcp.rs` | Integración del códec/estado DHCP: opciones, cotas, OFFER/REQUEST/ACK/NAK y transiciones |
-| `README.md` | Resumen y comandos |
+| `README.md` | Índice del repositorio y enlaces a `docs/` |
 | `docs/README.md` | Índice y estado |
-| `docs/tecnica.md` | Diseño, formatos y limitaciones |
+| `docs/tecnica.md` | Índice de la documentación técnica: tabla de páginas y regla de lectura |
+| `docs/tecnica/` | Páginas por tema: arquitectura/formatos, Ethernet/ARP/IPv4, UDP/TCP, pila/DHCP, sockets/netdevice/netlink y tests/límites/seguridad |
 | `docs/estructura.md` | Este mapa |
 
 ## Mapa de módulos
