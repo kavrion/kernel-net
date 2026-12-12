@@ -31,8 +31,12 @@ Integración real:
 - `kernel/src/virtio_net.rs` implementa `NetDevice` sobre virtio-net legacy
   (`1AF4:1000`), con colas RX/TX, cabecera virtio-net de 10 bytes, MTU 1500 y
   polling.
-- `kernel/src/net.rs` publica una única `NetStack<VirtioNet>` con
-  `10.0.2.15/24`, gateway `10.0.2.2` y DNS `10.0.2.3`.
+- `kernel/src/e1000e.rs` implementa `NetDevice` sobre Intel 82574L
+  (`8086:10d3/10f6/150c`), con BAR0 MMIO, rings legacy, `DmaBuffer` de 17
+  frames y polling; es el fallback cuando no hay virtio-net.
+- `kernel/src/net.rs` publica una única `NetStack<Nic>` (enum
+  `VirtioNet`/`E1000eNet`) con `10.0.2.15/24`, gateway `10.0.2.2` y DNS
+  `10.0.2.3`.
 - `kernel/src/net/tcp_socket.rs` añade `UdpSocket`, `TcpSocket` y `NetSocket`:
   puerto efímero automático, peer conectado, `connect` TCP acotado y liberación
   del puerto en `Drop`.
