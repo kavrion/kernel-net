@@ -14,7 +14,9 @@
 //!   [`loopback`], [`netlink`]);
 //! - a minimal IPv4 stack with ARP, ICMP echo, UDP and active/passive TCP
 //!   over a [`NetDevice`] ([`stack`]);
-//! - a pure DHCP client codec and state machine ([`dhcp`]).
+//! - a pure DHCP client codec and state machine ([`dhcp`]);
+//! - `AF_UNIX` socket pairs, pathname/abstract names, stream listeners and
+//!   datagram delivery ([`unix`]).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
@@ -33,6 +35,7 @@ pub mod socket;
 pub mod stack;
 pub mod tcp;
 pub mod udp;
+pub mod unix;
 
 pub use addr::{Ipv4Addr, MacAddr};
 pub use arp::{ArpCache, ArpOperation, ArpPacket};
@@ -49,3 +52,4 @@ pub use socket::{AddressFamily, Socket, SocketAddr, SocketTable, SocketType};
 pub use stack::{NetConfig, NetStack, TcpAccepted};
 pub use tcp::{TcpConnection, TcpEvent, TcpHeader, TcpState};
 pub use udp::UdpHeader;
+pub use unix::{UnixAddr, UnixSocketType};
