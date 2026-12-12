@@ -10,10 +10,11 @@ los conecta sobre un `NetDevice`.
 ```text
 kernel (syscall/fd/process)
   └── kernel::net        pila global, UdpSocket/TcpSocket, Pending::NetRead
-        └── NetStack<VirtioNet>
+        └── NetStack<Nic>  (VirtioNet o E1000eNet)
               ├── IPv4 + ICMP echo + UDP + TCP activo/pasivo
               ├── ARP + Ethernet
-              └── NetDevice  (kernel/src/virtio_net.rs, loopback en este crate)
+              └── NetDevice  (kernel/src/virtio_net.rs, kernel/src/e1000e.rs,
+                               loopback en este crate)
 
 módulos independientes: addr, checksum, ethernet, arp, ipv4, udp, tcp,
 dhcp (códec/estado puro), socket (SocketTable), netdev, loopback, netlink

@@ -160,9 +160,11 @@ Integración con `kernel`:
 - El bloqueo, las wait queues, las syscalls y la traducción de `poll`
   pertenecen a `kernel`; aquí se expone la API no bloqueante y
   `udp_readable`/`tcp_readable`/`tcp_writable`.
-- `kernel/src/virtio_net.rs` implementa `NetDevice` sobre virtio-net legacy y
-  `kernel/src/net.rs` construye `NetStack<VirtioNet>` con la configuración de
-  QEMU user-mode.
+- `kernel/src/virtio_net.rs` y `kernel/src/e1000e.rs` implementan `NetDevice`
+  sobre virtio-net legacy y e1000e; `kernel/src/net.rs` construye
+  `NetStack<Nic>` (enum que despacha a ambos) con la configuración DHCP o
+  estática de QEMU user-mode. virtio-net tiene prioridad; e1000e es el
+  fallback cuando no hay virtio.
 - La pila expone `listen`/`accept` no bloqueantes, pero no tiene
   retransmisión, RTT, temporizadores ni ventana dinámica. `kernel` ya cablea
   `listen`/`accept`/`accept4` y `Pending::NetAccept`; la deuda de este crate es
