@@ -1,12 +1,31 @@
 //! netlink messages and sockets.
 //!
-//! Routing and uevent families are not implemented yet: no message is ever
-//! queued or delivered. This module defines the wire header, alignment rules
-//! and length validation that every future family will share, plus the
-//! [`NetlinkSocket`] state behind `socket(AF_NETLINK, ...)`: family/protocol
-//! validation, `bind`/`getsockname` bookkeeping and the discard-only send
-//! path used until the kernel starts emitting uevents.
+//! This module defines the wire header, alignment rules and length validation
+//! that every family shares, plus the [`NetlinkSocket`] state behind
+//! `socket(AF_NETLINK, ...)`. `NETLINK_ROUTE` remains receive-empty and
+//! discard-only. `NETLINK_KOBJECT_UEVENT` adds a bounded per-socket queue,
+//! multicast delivery to every bound member of the kernel group and the
+//! raw uevent payload format consumed by udev/systemd:
+//!
+//! ```text
+//! action@devpath\0ACTION=...\0DEVPATH=/devices/...\0SUBSYSTEM=...\0...\0\0
+//! ```
+//!
+//! The payload carries no `nlmsghdr`; each property is NUL-terminated and a
+//! final NUL closes the environment, as in the Linux kernel. The queue holds
+//! at most [`MAX_QUEUED_MESSAGES`] datagrams and [`MAX_QUEUED_BYTES`] bytes;
+//! a message that would exceed either bound is dropped and counted in the
+//! socket overflow counter so uevent ordering is never rewritten.
+//!
+//! `recv` never blocks: an empty queue reports `EAGAIN` and the caller retries
+//! after `poll` says the socket is readable. `send` keeps the discard-only
+//! behavior for both families. The inventory replay performed when a socket
+//! binds the kernel group lives in the `kernel` crate, which owns the device
+//! registries.
 
+use alloc::collections::VecDeque;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use kernel_abi::Errno;
@@ -275,88 +294,231 @@ fn allocate_port_id() -> u32 {
     }
 }
 
-/// Bind state shared by every duplicate of a netlink descriptor.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Subscription group of `NETLINK_KOBJECT_UEVENT` used by udev.
+///
+/// Linux names group 1 `KERNEL`; it is the only accepted group for the uevent
+/// family because the kernel never sends to user-created groups.
+pub const KOBJECT_UEVENT_KERNEL_GROUP: u32 = 1;
+/// Accepted group mask for `NETLINK_KOBJECT_UEVENT`.
+pub const KOBJECT_UEVENT_GROUPS: u32 = KOBJECT_UEVENT_KERNEL_GROUP;
+
+/// Datagrams kept per socket before new events are counted as overflow.
+pub const MAX_QUEUED_MESSAGES: usize = 64;
+/// Payload bytes kept per socket before new events are counted as overflow.
+pub const MAX_QUEUED_BYTES: usize = 64 * 1024;
+
+/// Per-socket event queue shared by duplicated descriptors.
+#[derive(Debug, Default)]
+struct Queue {
+    messages: VecDeque<Vec<u8>>,
+    bytes: usize,
+    overflow: u64,
+}
+
+impl Queue {
+    /// Append one datagram, dropping it when either bound would be exceeded.
+    ///
+    /// Dropping the newest message preserves the order already queued for
+    /// udev; the overflow counter lets a future phase report `NLMSG_OVERRUN`.
+    fn push(&mut self, message: Vec<u8>) -> bool {
+        if message.is_empty() {
+            return false;
+        }
+        if self.messages.len() >= MAX_QUEUED_MESSAGES
+            || self.bytes.saturating_add(message.len()) > MAX_QUEUED_BYTES
+        {
+            self.overflow = self.overflow.saturating_add(1);
+            return false;
+        }
+        self.bytes += message.len();
+        self.messages.push_back(message);
+        true
+    }
+
+    /// Pop one datagram and copy up to `buf.len()` bytes (truncating it).
+    fn pop(&mut self, buf: &mut [u8]) -> Option<usize> {
+        let message = self.messages.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(message.len());
+        let copied = message.len().min(buf.len());
+        buf[..copied].copy_from_slice(&message[..copied]);
+        Some(copied)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+}
+
+/// Bind and queue state shared by every duplicate of a netlink descriptor.
+#[derive(Debug, Default)]
 struct State {
     local: Option<(u32, u32)>,
     nonblock: bool,
+    queue: Queue,
 }
 
-/// `AF_NETLINK` socket state.
-///
-/// There is no message queue yet: `recv` always reports `EAGAIN` and `send`
-/// validates the destination and discards the datagram. The socket still
-/// answers `bind`/`getsockname` and `poll` correctly so systemd/udev can open
-/// `NETLINK_KOBJECT_UEVENT` and `NETLINK_ROUTE` without the `EAFNOSUPPORT`
-/// failure.
-pub struct NetlinkSocket {
+/// State behind one kernel socket; several descriptors may share it.
+struct Shared {
+    /// Unique registration id, independent of the user-visible port id.
+    id: u32,
     protocol: NetlinkProtocol,
     socket_type: NetlinkSocketType,
     state: SpinLock<State>,
 }
 
+/// Next internal socket id used to deduplicate multicast registrations.
+static NEXT_SOCKET_ID: AtomicU32 = AtomicU32::new(1);
+
+/// Live `NETLINK_KOBJECT_UEVENT` subscribers, pruned lazily.
+static SUBSCRIBERS: SpinLock<Vec<(u32, Weak<Shared>)>> = SpinLock::new(Vec::new());
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let mut registry = SUBSCRIBERS.lock();
+        registry.retain(|(id, weak)| *id != self.id && weak.strong_count() > 0);
+    }
+}
+
+fn allocate_socket_id() -> u32 {
+    loop {
+        let id = NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+/// Deliver `message` to every socket bound to the uevent kernel group.
+///
+/// Returns the number of sockets that accepted the datagram. Sockets whose
+/// queue is full are counted in their own overflow counter and do not stop
+/// delivery to the rest.
+pub fn broadcast_uevent(message: &[u8]) -> usize {
+    if message.is_empty() {
+        return 0;
+    }
+    let subscribers = {
+        let mut registry = SUBSCRIBERS.lock();
+        let mut live = Vec::new();
+        registry.retain(|(_, weak)| match weak.upgrade() {
+            Some(shared) => {
+                live.push(shared);
+                true
+            }
+            None => false,
+        });
+        live
+    };
+    let mut delivered = 0;
+    for shared in subscribers {
+        if shared.protocol != NetlinkProtocol::KobjectUevent {
+            continue;
+        }
+        let mut state = shared.state.lock();
+        let subscribed = state
+            .local
+            .is_some_and(|(_, groups)| groups & KOBJECT_UEVENT_KERNEL_GROUP != 0);
+        if subscribed && state.queue.push(message.to_vec()) {
+            delivered += 1;
+        }
+    }
+    delivered
+}
+
+/// `AF_NETLINK` socket state.
+///
+/// `NETLINK_ROUTE` validates destinations and discards every datagram; its
+/// queue stays empty, so `recv` reports `EAGAIN`. `NETLINK_KOBJECT_UEVENT`
+/// queues raw uevent payloads pushed by the kernel and can be bound to the
+/// kernel multicast group.
+pub struct NetlinkSocket {
+    shared: Arc<Shared>,
+}
+
 impl NetlinkSocket {
     /// Create an unbound netlink socket.
-    pub const fn new(protocol: NetlinkProtocol, socket_type: NetlinkSocketType) -> Self {
+    pub fn new(protocol: NetlinkProtocol, socket_type: NetlinkSocketType) -> Self {
         Self {
-            protocol,
-            socket_type,
-            state: SpinLock::new(State {
-                local: None,
-                nonblock: false,
+            shared: Arc::new(Shared {
+                id: allocate_socket_id(),
+                protocol,
+                socket_type,
+                state: SpinLock::new(State::default()),
             }),
         }
     }
 
     /// Protocol selected at creation.
-    pub const fn protocol(&self) -> NetlinkProtocol {
-        self.protocol
+    pub fn protocol(&self) -> NetlinkProtocol {
+        self.shared.protocol
     }
 
     /// `SOCK_RAW`/`SOCK_DGRAM` selected at creation.
-    pub const fn socket_type(&self) -> NetlinkSocketType {
-        self.socket_type
+    pub fn socket_type(&self) -> NetlinkSocketType {
+        self.shared.socket_type
     }
 
     /// Bind a port id and multicast group mask.
     ///
     /// A zero `pid` asks the kernel for a unique port id. Rebinding keeps the
     /// assigned id when `pid` is zero and updates `groups`; a different
-    /// non-zero `pid` on an already bound socket is `EINVAL`. Group masks are
-    /// stored without restrictions because the kernel never delivers
-    /// multicast messages yet.
+    /// non-zero `pid` on an already bound socket is `EINVAL`. For
+    /// `NETLINK_KOBJECT_UEVENT` only the kernel group (mask `1`) is accepted
+    /// and a zero mask unsubscribes the socket; `NETLINK_ROUTE` stores any
+    /// mask because the kernel never delivers route multicast in this phase.
     pub fn bind(&self, pid: u32, groups: u32) -> KernelResult<()> {
-        let mut state = self.state.lock();
-        let pid = match state.local {
-            Some((bound, _)) if pid == 0 => bound,
-            Some((bound, _)) if pid != bound => return Err(KernelError::InvalidArgument),
-            _ if pid == 0 => allocate_port_id(),
-            _ => pid,
-        };
-        state.local = Some((pid, groups));
+        if self.shared.protocol == NetlinkProtocol::KobjectUevent
+            && groups & !KOBJECT_UEVENT_GROUPS != 0
+        {
+            return Err(KernelError::InvalidArgument);
+        }
+        {
+            let mut state = self.shared.state.lock();
+            let pid = match state.local {
+                Some((bound, _)) if pid == 0 => bound,
+                Some((bound, _)) if pid != bound => return Err(KernelError::InvalidArgument),
+                _ if pid == 0 => allocate_port_id(),
+                _ => pid,
+            };
+            state.local = Some((pid, groups));
+        }
+        self.sync_subscription(groups);
         Ok(())
+    }
+
+    /// Register or remove this socket from the uevent multicast registry.
+    fn sync_subscription(&self, groups: u32) {
+        if self.shared.protocol != NetlinkProtocol::KobjectUevent {
+            return;
+        }
+        let mut registry = SUBSCRIBERS.lock();
+        registry.retain(|(id, weak)| *id != self.shared.id && weak.strong_count() > 0);
+        if groups & KOBJECT_UEVENT_KERNEL_GROUP != 0 {
+            registry.push((self.shared.id, Arc::downgrade(&self.shared)));
+        }
     }
 
     /// Bound `(pid, groups)`, or `None` before `bind`.
     pub fn local_addr(&self) -> Option<(u32, u32)> {
-        self.state.lock().local
+        self.shared.state.lock().local
     }
 
     /// Whether blocking reads should report `EAGAIN` instead of waiting.
     pub fn nonblock(&self) -> bool {
-        self.state.lock().nonblock
+        self.shared.state.lock().nonblock
     }
 
     /// Store the descriptor's `O_NONBLOCK`/`SOCK_NONBLOCK` state.
     pub fn set_nonblock(&self, nonblock: bool) {
-        self.state.lock().nonblock = nonblock;
+        self.shared.state.lock().nonblock = nonblock;
     }
 
     /// Validate a destination and discard the datagram.
     ///
     /// Sends to the kernel (`pid = 0`) and to any unicast port are accepted and
-    /// dropped; there is no local delivery yet. A non-zero multicast group
-    /// mask needs `CAP_NET_ADMIN` on Linux, so it returns `EPERM` here.
+    /// dropped. A non-zero multicast group mask needs `CAP_NET_ADMIN` on
+    /// Linux, so it returns `EPERM` here. `NETLINK_KOBJECT_UEVENT` only emits
+    /// kernel-to-user events in this phase.
     pub fn send_to(&self, _pid: u32, groups: u32) -> KernelResult<()> {
         if groups != 0 {
             return Err(KernelError::Abi(Errno::EPERM));
@@ -364,197 +526,54 @@ impl NetlinkSocket {
         Ok(())
     }
 
-    /// No event source is wired yet, so every receive is `WouldBlock`.
-    pub fn recv(&self, _buf: &mut [u8]) -> KernelResult<usize> {
-        Err(KernelError::WouldBlock)
+    /// Queue one raw uevent payload for this socket.
+    ///
+    /// The payload carries no `nlmsghdr`: `action@devpath\0KEY=value\0...`.
+    /// Returns `false` for a non-uevent socket, an empty message or a full
+    /// queue; a full queue increments the overflow counter. `NETLINK_ROUTE`
+    /// never accepts queued events so the families are not mixed.
+    pub fn push_event(&self, message: Vec<u8>) -> bool {
+        if self.shared.protocol != NetlinkProtocol::KobjectUevent {
+            return false;
+        }
+        self.shared.state.lock().queue.push(message)
     }
 
-    /// A netlink socket never has queued input in this phase.
+    /// Pop one datagram, copying up to `buf.len()` bytes.
+    ///
+    /// A datagram longer than `buf` is truncated and the rest is discarded,
+    /// matching datagram sockets. An empty queue reports
+    /// [`KernelError::WouldBlock`] (`EAGAIN`) in both blocking and
+    /// non-blocking modes; the descriptor layer retries after `poll`.
+    pub fn recv(&self, buf: &mut [u8]) -> KernelResult<usize> {
+        self.shared
+            .state
+            .lock()
+            .queue
+            .pop(buf)
+            .ok_or(KernelError::WouldBlock)
+    }
+
+    /// Whether at least one datagram is queued.
     pub fn readable(&self) -> bool {
-        false
+        !self.shared.state.lock().queue.is_empty()
     }
 
     /// Writes are accepted and discarded, so the socket is always writable.
     pub fn writable(&self) -> bool {
         true
     }
+
+    /// Number of events dropped because the queue was full.
+    pub fn overflow_count(&self) -> u64 {
+        self.shared.state.lock().queue.overflow
+    }
+
+    /// Number of datagrams currently queued.
+    pub fn queued_messages(&self) -> usize {
+        self.shared.state.lock().queue.messages.len()
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn message_roundtrip() {
-        let flags = NlMsgFlags::REQUEST | NlMsgFlags::ACK;
-        let mut header = NlMsgHeader::new(RTM_NEWLINK, flags, 7, 1);
-        header.len = 20;
-
-        let mut buf = [0u8; 20];
-        header.write_to(&mut buf).unwrap();
-        buf[16..].copy_from_slice(b"abcd");
-
-        let message = NetlinkMessage::parse(&buf).unwrap();
-        assert_eq!(message.header, header);
-        assert_eq!(message.payload, b"abcd");
-        assert!(NlMsgFlags(message.header.flags).contains(NlMsgFlags::ACK));
-    }
-
-    #[test]
-    fn rejects_bad_lengths() {
-        assert_eq!(
-            NetlinkMessage::parse(&[0u8; 15]).err().unwrap(),
-            KernelError::InvalidArgument
-        );
-
-        let mut buf = [0u8; NLMSG_HDRLEN];
-        buf[0..4].copy_from_slice(&12u32.to_le_bytes());
-        assert_eq!(
-            NetlinkMessage::parse(&buf).err().unwrap(),
-            KernelError::InvalidArgument
-        );
-
-        buf[0..4].copy_from_slice(&64u32.to_le_bytes());
-        assert_eq!(
-            NetlinkMessage::parse(&buf).err().unwrap(),
-            KernelError::InvalidArgument
-        );
-        assert_eq!(
-            NlMsgHeader::new(1, NlMsgFlags::empty(), 0, 0)
-                .write_to(&mut [0u8; 8])
-                .err()
-                .unwrap(),
-            KernelError::InvalidArgument
-        );
-    }
-
-    #[test]
-    fn alignment_rules() {
-        assert_eq!(align(0), 0);
-        assert_eq!(align(1), 4);
-        assert_eq!(align(4), 4);
-        assert_eq!(align(5), 8);
-        assert_eq!(align(16), 16);
-    }
-
-    #[test]
-    fn attribute_parsing() {
-        let mut buf = [0u8; 8];
-        buf[0..2].copy_from_slice(&8u16.to_le_bytes());
-        buf[2..4].copy_from_slice(&3u16.to_le_bytes());
-        buf[4..8].copy_from_slice(b"data");
-
-        let (header, payload) = NlAttrHeader::parse(&buf).unwrap();
-        assert_eq!(header.attr_type, 3);
-        assert_eq!(payload, b"data");
-        assert_eq!(header.aligned_len(), 8);
-
-        buf[0..2].copy_from_slice(&2u16.to_le_bytes());
-        assert_eq!(
-            NlAttrHeader::parse(&buf).err().unwrap(),
-            KernelError::InvalidArgument
-        );
-    }
-
-    #[test]
-    fn abi_layout() {
-        assert_eq!(core::mem::size_of::<NlMsgHeader>(), NLMSG_HDRLEN);
-        assert_eq!(core::mem::offset_of!(NlMsgHeader, seq), 8);
-        assert_eq!(core::mem::size_of::<NlAttrHeader>(), NLA_HDRLEN);
-    }
-
-    #[test]
-    fn sockaddr_nl_roundtrip_and_pad() {
-        let bytes = encode_sockaddr_nl(4321, 0x3);
-        assert_eq!(bytes.len(), SOCKADDR_NL_LEN);
-        assert_eq!(u16::from_ne_bytes([bytes[0], bytes[1]]), AF_NETLINK);
-        assert_eq!(&bytes[2..4], &[0u8; 2]);
-        assert_eq!(decode_sockaddr_nl(&bytes), Ok((4321, 0x3)));
-    }
-
-    #[test]
-    fn sockaddr_nl_rejects_short_and_foreign_families() {
-        assert_eq!(
-            decode_sockaddr_nl(&[0u8; SOCKADDR_NL_LEN - 1])
-                .err()
-                .unwrap(),
-            KernelError::InvalidArgument
-        );
-        let mut bytes = encode_sockaddr_nl(1, 0);
-        bytes[0..2].copy_from_slice(&AF_NETLINK.wrapping_add(1).to_ne_bytes());
-        assert_eq!(
-            decode_sockaddr_nl(&bytes).err().unwrap(),
-            KernelError::InvalidArgument
-        );
-    }
-
-    #[test]
-    fn protocol_and_socket_type_values() {
-        assert_eq!(NetlinkProtocol::from_raw(0), Some(NetlinkProtocol::Route));
-        assert_eq!(
-            NetlinkProtocol::from_raw(15),
-            Some(NetlinkProtocol::KobjectUevent)
-        );
-        assert_eq!(NetlinkProtocol::from_raw(1), None);
-        assert_eq!(NetlinkProtocol::Route.raw(), 0);
-        assert_eq!(NetlinkProtocol::KobjectUevent.raw(), 15);
-        assert_eq!(NetlinkSocketType::Raw.raw(), 3);
-        assert_eq!(NetlinkSocketType::Datagram.raw(), 2);
-    }
-
-    #[test]
-    fn bind_stores_pid_and_groups() {
-        let socket = NetlinkSocket::new(NetlinkProtocol::Route, NetlinkSocketType::Raw);
-        assert_eq!(socket.local_addr(), None);
-        socket.bind(42, 0x5).unwrap();
-        assert_eq!(socket.local_addr(), Some((42, 0x5)));
-        socket.bind(42, 0).unwrap();
-        assert_eq!(socket.local_addr(), Some((42, 0)));
-        socket.bind(0, 0x1).unwrap();
-        assert_eq!(socket.local_addr(), Some((42, 0x1)));
-        assert_eq!(
-            socket.bind(43, 0).err().unwrap(),
-            KernelError::InvalidArgument
-        );
-    }
-
-    #[test]
-    fn bind_zero_assigns_unique_nonzero_port_ids() {
-        let first = NetlinkSocket::new(NetlinkProtocol::Route, NetlinkSocketType::Raw);
-        let second = NetlinkSocket::new(NetlinkProtocol::Route, NetlinkSocketType::Raw);
-        first.bind(0, 0).unwrap();
-        second.bind(0, 0).unwrap();
-        let first_pid = first.local_addr().unwrap().0;
-        let second_pid = second.local_addr().unwrap().0;
-        assert_ne!(first_pid, 0);
-        assert_ne!(second_pid, 0);
-        assert_ne!(first_pid, second_pid);
-    }
-
-    #[test]
-    fn send_discards_unicast_and_denies_groups() {
-        let socket = NetlinkSocket::new(NetlinkProtocol::KobjectUevent, NetlinkSocketType::Raw);
-        assert_eq!(socket.send_to(0, 0), Ok(()));
-        assert_eq!(socket.send_to(1234, 0), Ok(()));
-        assert_eq!(
-            socket.send_to(0, 1).err().unwrap(),
-            KernelError::Abi(Errno::EPERM)
-        );
-    }
-
-    #[test]
-    fn receive_is_always_would_block_and_tracks_nonblock() {
-        let socket = NetlinkSocket::new(NetlinkProtocol::Route, NetlinkSocketType::Datagram);
-        assert_eq!(
-            socket.recv(&mut [0u8; 8]).err().unwrap(),
-            KernelError::WouldBlock
-        );
-        assert!(!socket.readable());
-        assert!(socket.writable());
-        assert!(!socket.nonblock());
-        socket.set_nonblock(true);
-        assert!(socket.nonblock());
-        socket.set_nonblock(false);
-        assert!(!socket.nonblock());
-    }
-}
+mod tests;

@@ -17,9 +17,9 @@
 //! - a pure DHCP client codec and state machine ([`dhcp`]);
 //! - `AF_UNIX` socket pairs, pathname/abstract names, stream listeners and
 //!   datagram delivery ([`unix`]);
-//! - `AF_NETLINK` socket state for `NETLINK_ROUTE`/`NETLINK_KOBJECT_UEVENT`
-//!   (bind bookkeeping and discard-only sends; no events are emitted yet)
-//!   ([`netlink`]).
+//! - `AF_NETLINK` socket state for `NETLINK_ROUTE`/`NETLINK_KOBJECT_UEVENT`:
+//!   bind bookkeeping, a bounded per-socket uevent queue, multicast delivery
+//!   to the kernel group and discard-only sends ([`netlink`]).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 

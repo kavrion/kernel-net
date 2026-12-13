@@ -104,9 +104,9 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | `socket` | [`socket.rs`](../src/socket.rs) | Trait `Socket`, direcciones y tabla de descriptores | `Socket`, `SocketAddr`, `AddressFamily`, `SocketType`, `SocketTable` | 3 |
 | `netdev` | [`netdev.rs`](../src/netdev.rs) | Contrato de interfaz de red y flags `IFF_*` | `NetDevice`, `NetdevFlags` | 1 |
 | `loopback` | [`loopback.rs`](../src/loopback.rs) | Interfaz `lo` en memoria con cola acotada | `LoopbackDevice` | 5 |
-| `netlink` | [`netlink.rs`](../src/netlink.rs) | Cabeceras netlink, flags, atributos y alineación | `NlMsgHeader`, `NlMsgFlags`, `NetlinkMessage`, `NlAttrHeader` | 5 |
+| `netlink` | [`netlink.rs`](../src/netlink.rs), [`netlink/tests.rs`](../src/netlink/tests.rs) | Cabeceras y atributos netlink; socket con cola acotada, multicast al grupo kernel 1 y registro de suscriptores | `NetlinkSocket`, `NlMsgHeader`, `NlMsgFlags`, `NlAttrHeader`, `broadcast_uevent` | 12 |
 
-Total actual: **106 tests de host** (49 unitarios y 57 de integración en
+Total actual: **139 tests de host** (82 unitarios y 57 de integración en
 `tests/`).
 
 ## Contratos con el kernel y reglas de dependencia
@@ -232,8 +232,9 @@ Límites actuales:
   rebinding, relay/agente ni servidor; sin temporizadores ni sockets.
 - Sin IPv6, NAT, netfilter, DNS aplicado ni TLS; esas piezas son de userland o
   quedan fuera de v1.
-- netlink solo define cabeceras, flags y alineación; no hay familias
-  registradas.
+- netlink implementa `KOBJECT_UEVENT` (cola, grupo kernel 1 y payloads
+  crudos); `ROUTE` sigue discard-only, no hay hotplug real ni atributos de
+  ruta.
 
 Deuda y próximos pasos coherentes con F3.3:
 
@@ -244,7 +245,8 @@ Deuda y próximos pasos coherentes con F3.3:
 3. Checksum UDP de salida y reensamblado de fragmentos IPv4.
 4. Aplicación de DHCP/DNS al arranque, temporizadores de descubrimiento y
    renovación, e interfaz múltiple con rutas.
-5. netlink: `KOBJECT_UEVENT` y `ROUTE` con atributos.
+5. netlink: productor hotplug real, atributos de `ROUTE` y fuzzing de los
+   payloads.
 6. Fuzzing de los parsers ARP/IPv4/TCP/DHCP y del demultiplexado de la pila.
 
 Para `xpm`/`xpkg`, la descarga por HTTP/TLS y la verificación de firmas siguen

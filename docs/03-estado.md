@@ -32,7 +32,10 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
 - Netdevice: trait y flags; `LoopbackDevice` como implementación local. El
   driver real `virtio-net` vive en `kernel`.
 - Loopback: cola en memoria funcional; no inyecta en IPv4/ICMP.
-- netlink: solo cabecera, alineación y validación de longitudes; sin familias
-  registradas.
-- 106 tests de host: 49 unitarios por módulo y 57 de integración en `tests/`
-  (`stack.rs`, `stack_ipv4.rs`, `tcp_stack.rs`, `tcp_server.rs`, `dhcp.rs`).
+- netlink: cola acotada por socket (64 mensajes/64 KiB), multicast al grupo
+  kernel 1, registro de suscriptores `Weak`, `push_event`/`broadcast_uevent` y
+  `recv` no bloqueante; `KOBJECT_UEVENT` entrega payloads crudos. `ROUTE` sigue
+  discard-only y no hay productor hotplug.
+- 139 tests de host: 82 unitarios por módulo (incluye `netlink/tests.rs`) y
+  57 de integración en `tests/` (`stack.rs`, `stack_ipv4.rs`, `tcp_stack.rs`,
+  `tcp_server.rs`, `dhcp.rs`).
