@@ -28,7 +28,7 @@ kernel-net/
 │   ├── socket.rs         # trait Socket y SocketTable
 │   ├── netdev.rs         # trait NetDevice y flags
 │   ├── loopback.rs       # LoopbackDevice
-│   └── netlink.rs        # nlmsghdr, nlattr y alineación
+│   └── netlink/          # netlink.rs (cabeceras) + tests.rs
 ├── tests/
 │   ├── support/
 │   │   └── mod.rs        # NetDevice fake y helpers de frames
@@ -77,7 +77,8 @@ helpers propios y no necesita red.
 | `src/socket.rs` | Trait `Socket`, `SocketAddr` y tabla de descriptores |
 | `src/netdev.rs` | Trait `NetDevice` y `NetdevFlags` |
 | `src/loopback.rs` | Implementación en memoria de `NetDevice` |
-| `src/netlink.rs` | Cabeceras netlink, flags, atributos y alineación |
+| `src/netlink.rs` | Cabeceras, flags y atributos netlink; `NetlinkSocket` con cola acotada, multicast al grupo kernel 1, registro de `Weak` y `recv`. |
+| `src/netlink/tests.rs` | Tests de host de la cola, multicast, overflow y formato de payloads. |
 | `tests/support/mod.rs` | `NetDevice` fake con cola de envío/recepción y constructores de frames |
 | `tests/stack.rs` | Integración de ARP, ICMP, UDP y API pública de `NetStack` |
 | `tests/stack_ipv4.rs` | Integración de IPv4, checksums, gateway y broadcast |
@@ -167,8 +168,10 @@ descriptor. `stack` es la única pieza que conoce todos los protocolos y el
 
 ### Una familia netlink
 
-- Si crece, convierte `netlink.rs` en `netlink/mod.rs` + `netlink/route.rs`,
-  `netlink/uevent.rs`, etc. `mod.rs` solo declara y despacha.
+`netlink.rs` ya implementa el socket y la familia `KOBJECT_UEVENT`; el
+productor hotplug y los atributos de `ROUTE` siguen pendientes. Si crece,
+convierte `netlink.rs` en `netlink/mod.rs` + `netlink/route.rs`,
+`netlink/uevent.rs`, etc. `mod.rs` solo declara y despacha.
 - Mantén el parseo de cabeceras/atributos en el módulo común y las familias en
   submódulos.
 - No registres familias globales sin un plan de ciclo de vida.
