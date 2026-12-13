@@ -16,7 +16,10 @@
 //!   over a [`NetDevice`] ([`stack`]);
 //! - a pure DHCP client codec and state machine ([`dhcp`]);
 //! - `AF_UNIX` socket pairs, pathname/abstract names, stream listeners and
-//!   datagram delivery ([`unix`]).
+//!   datagram delivery ([`unix`]);
+//! - `AF_NETLINK` socket state for `NETLINK_ROUTE`/`NETLINK_KOBJECT_UEVENT`
+//!   (bind bookkeeping and discard-only sends; no events are emitted yet)
+//!   ([`netlink`]).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
@@ -47,7 +50,7 @@ pub use ethernet::{ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader};
 pub use ipv4::{IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, Ipv4Header};
 pub use loopback::LoopbackDevice;
 pub use netdev::{NetDevice, NetdevFlags};
-pub use netlink::{NlMsgFlags, NlMsgHeader};
+pub use netlink::{NetlinkProtocol, NetlinkSocketType, NlMsgFlags, NlMsgHeader};
 pub use socket::{AddressFamily, Socket, SocketAddr, SocketTable, SocketType};
 pub use stack::{NetConfig, NetStack, TcpAccepted};
 pub use tcp::{TcpConnection, TcpEvent, TcpHeader, TcpState};

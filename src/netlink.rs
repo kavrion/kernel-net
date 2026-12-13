@@ -1,10 +1,26 @@
-//! netlink message header skeleton.
+//! netlink messages and sockets.
 //!
-//! Routing and uevent families are not registered yet; this module only
-//! defines the wire header, alignment rules and length validation that every
-//! future family will share.
+//! Routing and uevent families are not implemented yet: no message is ever
+//! queued or delivered. This module defines the wire header, alignment rules
+//! and length validation that every future family will share, plus the
+//! [`NetlinkSocket`] state behind `socket(AF_NETLINK, ...)`: family/protocol
+//! validation, `bind`/`getsockname` bookkeeping and the discard-only send
+//! path used until the kernel starts emitting uevents.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use kernel_abi::Errno;
+use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
+
+/// `AF_NETLINK`.
+pub const AF_NETLINK: u16 = 16;
+/// `NETLINK_ROUTE`.
+pub const NETLINK_ROUTE: u32 = 0;
+/// `NETLINK_KOBJECT_UEVENT`.
+pub const NETLINK_KOBJECT_UEVENT: u32 = 15;
+/// `sizeof(struct sockaddr_nl)`.
+pub const SOCKADDR_NL_LEN: usize = 12;
 
 /// netlink alignment granularity.
 pub const NLMSG_ALIGNTO: usize = 4;
@@ -171,6 +187,199 @@ impl NlAttrHeader {
     }
 }
 
+/// netlink protocol selected by the third `socket(2)` argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetlinkProtocol {
+    /// `NETLINK_ROUTE` (protocol 0).
+    Route,
+    /// `NETLINK_KOBJECT_UEVENT` (protocol 15).
+    KobjectUevent,
+}
+
+impl NetlinkProtocol {
+    /// Decode a `socket(2)` protocol number; other protocols are unsupported.
+    pub const fn from_raw(protocol: u32) -> Option<Self> {
+        match protocol {
+            NETLINK_ROUTE => Some(Self::Route),
+            NETLINK_KOBJECT_UEVENT => Some(Self::KobjectUevent),
+            _ => None,
+        }
+    }
+
+    /// Raw protocol number used by `SO_PROTOCOL` and `socket(2)`.
+    pub const fn raw(self) -> u32 {
+        match self {
+            Self::Route => NETLINK_ROUTE,
+            Self::KobjectUevent => NETLINK_KOBJECT_UEVENT,
+        }
+    }
+}
+
+/// Datagram semantics of the descriptor (`SOCK_RAW` or `SOCK_DGRAM`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetlinkSocketType {
+    /// `SOCK_RAW`.
+    Raw,
+    /// `SOCK_DGRAM`.
+    Datagram,
+}
+
+impl NetlinkSocketType {
+    /// Raw `SOCK_*` value reported by `SO_TYPE`.
+    pub const fn raw(self) -> u32 {
+        match self {
+            Self::Raw => 3,
+            Self::Datagram => 2,
+        }
+    }
+}
+
+/// `struct sockaddr_nl` bytes in host order.
+///
+/// The kernel only requires the length and family; `nl_pad` is ignored and
+/// always encoded as zero. `pid` and `groups` are copied verbatim.
+pub fn decode_sockaddr_nl(bytes: &[u8]) -> KernelResult<(u32, u32)> {
+    if bytes.len() < SOCKADDR_NL_LEN {
+        return Err(KernelError::InvalidArgument);
+    }
+    let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
+    if family != AF_NETLINK {
+        return Err(KernelError::InvalidArgument);
+    }
+    let pid = u32::from_ne_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let groups = u32::from_ne_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    Ok((pid, groups))
+}
+
+/// Encode a `sockaddr_nl` with a zero pad field.
+pub fn encode_sockaddr_nl(pid: u32, groups: u32) -> [u8; SOCKADDR_NL_LEN] {
+    let mut bytes = [0u8; SOCKADDR_NL_LEN];
+    bytes[0..2].copy_from_slice(&AF_NETLINK.to_ne_bytes());
+    bytes[4..8].copy_from_slice(&pid.to_ne_bytes());
+    bytes[8..12].copy_from_slice(&groups.to_ne_bytes());
+    bytes
+}
+
+/// Next kernel-assigned port id for `bind(pid = 0)`.
+///
+/// Linux derives the id from the calling process; here a per-kernel counter
+/// keeps the value unique and non-zero without depending on the scheduler.
+static NEXT_PORT_ID: AtomicU32 = AtomicU32::new(1);
+
+fn allocate_port_id() -> u32 {
+    loop {
+        let id = NEXT_PORT_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+/// Bind state shared by every duplicate of a netlink descriptor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct State {
+    local: Option<(u32, u32)>,
+    nonblock: bool,
+}
+
+/// `AF_NETLINK` socket state.
+///
+/// There is no message queue yet: `recv` always reports `EAGAIN` and `send`
+/// validates the destination and discards the datagram. The socket still
+/// answers `bind`/`getsockname` and `poll` correctly so systemd/udev can open
+/// `NETLINK_KOBJECT_UEVENT` and `NETLINK_ROUTE` without the `EAFNOSUPPORT`
+/// failure.
+pub struct NetlinkSocket {
+    protocol: NetlinkProtocol,
+    socket_type: NetlinkSocketType,
+    state: SpinLock<State>,
+}
+
+impl NetlinkSocket {
+    /// Create an unbound netlink socket.
+    pub const fn new(protocol: NetlinkProtocol, socket_type: NetlinkSocketType) -> Self {
+        Self {
+            protocol,
+            socket_type,
+            state: SpinLock::new(State {
+                local: None,
+                nonblock: false,
+            }),
+        }
+    }
+
+    /// Protocol selected at creation.
+    pub const fn protocol(&self) -> NetlinkProtocol {
+        self.protocol
+    }
+
+    /// `SOCK_RAW`/`SOCK_DGRAM` selected at creation.
+    pub const fn socket_type(&self) -> NetlinkSocketType {
+        self.socket_type
+    }
+
+    /// Bind a port id and multicast group mask.
+    ///
+    /// A zero `pid` asks the kernel for a unique port id. Rebinding keeps the
+    /// assigned id when `pid` is zero and updates `groups`; a different
+    /// non-zero `pid` on an already bound socket is `EINVAL`. Group masks are
+    /// stored without restrictions because the kernel never delivers
+    /// multicast messages yet.
+    pub fn bind(&self, pid: u32, groups: u32) -> KernelResult<()> {
+        let mut state = self.state.lock();
+        let pid = match state.local {
+            Some((bound, _)) if pid == 0 => bound,
+            Some((bound, _)) if pid != bound => return Err(KernelError::InvalidArgument),
+            _ if pid == 0 => allocate_port_id(),
+            _ => pid,
+        };
+        state.local = Some((pid, groups));
+        Ok(())
+    }
+
+    /// Bound `(pid, groups)`, or `None` before `bind`.
+    pub fn local_addr(&self) -> Option<(u32, u32)> {
+        self.state.lock().local
+    }
+
+    /// Whether blocking reads should report `EAGAIN` instead of waiting.
+    pub fn nonblock(&self) -> bool {
+        self.state.lock().nonblock
+    }
+
+    /// Store the descriptor's `O_NONBLOCK`/`SOCK_NONBLOCK` state.
+    pub fn set_nonblock(&self, nonblock: bool) {
+        self.state.lock().nonblock = nonblock;
+    }
+
+    /// Validate a destination and discard the datagram.
+    ///
+    /// Sends to the kernel (`pid = 0`) and to any unicast port are accepted and
+    /// dropped; there is no local delivery yet. A non-zero multicast group
+    /// mask needs `CAP_NET_ADMIN` on Linux, so it returns `EPERM` here.
+    pub fn send_to(&self, _pid: u32, groups: u32) -> KernelResult<()> {
+        if groups != 0 {
+            return Err(KernelError::Abi(Errno::EPERM));
+        }
+        Ok(())
+    }
+
+    /// No event source is wired yet, so every receive is `WouldBlock`.
+    pub fn recv(&self, _buf: &mut [u8]) -> KernelResult<usize> {
+        Err(KernelError::WouldBlock)
+    }
+
+    /// A netlink socket never has queued input in this phase.
+    pub fn readable(&self) -> bool {
+        false
+    }
+
+    /// Writes are accepted and discarded, so the socket is always writable.
+    pub fn writable(&self) -> bool {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +461,100 @@ mod tests {
         assert_eq!(core::mem::size_of::<NlMsgHeader>(), NLMSG_HDRLEN);
         assert_eq!(core::mem::offset_of!(NlMsgHeader, seq), 8);
         assert_eq!(core::mem::size_of::<NlAttrHeader>(), NLA_HDRLEN);
+    }
+
+    #[test]
+    fn sockaddr_nl_roundtrip_and_pad() {
+        let bytes = encode_sockaddr_nl(4321, 0x3);
+        assert_eq!(bytes.len(), SOCKADDR_NL_LEN);
+        assert_eq!(u16::from_ne_bytes([bytes[0], bytes[1]]), AF_NETLINK);
+        assert_eq!(&bytes[2..4], &[0u8; 2]);
+        assert_eq!(decode_sockaddr_nl(&bytes), Ok((4321, 0x3)));
+    }
+
+    #[test]
+    fn sockaddr_nl_rejects_short_and_foreign_families() {
+        assert_eq!(
+            decode_sockaddr_nl(&[0u8; SOCKADDR_NL_LEN - 1])
+                .err()
+                .unwrap(),
+            KernelError::InvalidArgument
+        );
+        let mut bytes = encode_sockaddr_nl(1, 0);
+        bytes[0..2].copy_from_slice(&AF_NETLINK.wrapping_add(1).to_ne_bytes());
+        assert_eq!(
+            decode_sockaddr_nl(&bytes).err().unwrap(),
+            KernelError::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn protocol_and_socket_type_values() {
+        assert_eq!(NetlinkProtocol::from_raw(0), Some(NetlinkProtocol::Route));
+        assert_eq!(
+            NetlinkProtocol::from_raw(15),
+            Some(NetlinkProtocol::KobjectUevent)
+        );
+        assert_eq!(NetlinkProtocol::from_raw(1), None);
+        assert_eq!(NetlinkProtocol::Route.raw(), 0);
+        assert_eq!(NetlinkProtocol::KobjectUevent.raw(), 15);
+        assert_eq!(NetlinkSocketType::Raw.raw(), 3);
+        assert_eq!(NetlinkSocketType::Datagram.raw(), 2);
+    }
+
+    #[test]
+    fn bind_stores_pid_and_groups() {
+        let socket = NetlinkSocket::new(NetlinkProtocol::Route, NetlinkSocketType::Raw);
+        assert_eq!(socket.local_addr(), None);
+        socket.bind(42, 0x5).unwrap();
+        assert_eq!(socket.local_addr(), Some((42, 0x5)));
+        socket.bind(42, 0).unwrap();
+        assert_eq!(socket.local_addr(), Some((42, 0)));
+        socket.bind(0, 0x1).unwrap();
+        assert_eq!(socket.local_addr(), Some((42, 0x1)));
+        assert_eq!(
+            socket.bind(43, 0).err().unwrap(),
+            KernelError::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn bind_zero_assigns_unique_nonzero_port_ids() {
+        let first = NetlinkSocket::new(NetlinkProtocol::Route, NetlinkSocketType::Raw);
+        let second = NetlinkSocket::new(NetlinkProtocol::Route, NetlinkSocketType::Raw);
+        first.bind(0, 0).unwrap();
+        second.bind(0, 0).unwrap();
+        let first_pid = first.local_addr().unwrap().0;
+        let second_pid = second.local_addr().unwrap().0;
+        assert_ne!(first_pid, 0);
+        assert_ne!(second_pid, 0);
+        assert_ne!(first_pid, second_pid);
+    }
+
+    #[test]
+    fn send_discards_unicast_and_denies_groups() {
+        let socket = NetlinkSocket::new(NetlinkProtocol::KobjectUevent, NetlinkSocketType::Raw);
+        assert_eq!(socket.send_to(0, 0), Ok(()));
+        assert_eq!(socket.send_to(1234, 0), Ok(()));
+        assert_eq!(
+            socket.send_to(0, 1).err().unwrap(),
+            KernelError::Abi(Errno::EPERM)
+        );
+    }
+
+    #[test]
+    fn receive_is_always_would_block_and_tracks_nonblock() {
+        let socket = NetlinkSocket::new(NetlinkProtocol::Route, NetlinkSocketType::Datagram);
+        assert_eq!(
+            socket.recv(&mut [0u8; 8]).err().unwrap(),
+            KernelError::WouldBlock
+        );
+        assert!(!socket.readable());
+        assert!(socket.writable());
+        assert!(!socket.nonblock());
+        socket.set_nonblock(true);
+        assert!(socket.nonblock());
+        socket.set_nonblock(false);
+        assert!(!socket.nonblock());
     }
 }
