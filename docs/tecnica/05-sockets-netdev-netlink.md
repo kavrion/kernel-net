@@ -47,14 +47,23 @@ Integración real:
   `recvmsg` recorren iovecs y control en todas las familias: netlink y
   `AF_UNIX` con `SO_PASSCRED` entregan `SCM_CREDENTIALS`, y las opciones de
   timestamp añaden `SCM_TIMESTAMP*`/`SCM_TIMESTAMPING*` con ABI OLD/NEW.
-  `unix.rs` implementa `AF_UNIX` stream/datagram con pathname/abstract,
-  `listen`/`accept`, `send_to` con origen, `Ucred` y derechos opacos
-  `Arc<dyn Any + Send + Sync>` por mensaje (`send_with_creds_rights`,
-  `send_to_with_creds_rights`, `recv_with_metadata`); los streams adjuntan
-  credenciales y derechos al primer byte y guardan credenciales de
-  propietario/peer para `SO_PEERCRED`. El kernel duplica/instala los fds,
+  `unix.rs` implementa `AF_UNIX` stream/datagram/seqpacket con
+  pathname/abstract (`decode_addr` acepta `sockaddr_un` con o sin NUL final;
+  sin NUL usa todos los bytes de `sun_path[..addrlen - 2]`, como Linux),
+  `listen`/`accept` para stream y seqpacket, `send_to` con
+  origen, `Ucred` y derechos opacos `Arc<dyn Any + Send + Sync>` por mensaje
+  (`send_with_creds_rights`, `send_to_with_creds_rights`,
+  `recv_with_metadata`); los streams adjuntan credenciales y derechos al primer
+  byte y guardan credenciales de propietario/peer para `SO_PEERCRED`.
+  `unix/seqpacket.rs` modela la conexión seqpacket como un canal de mensajes
+  acotado por dirección (128 mensajes y 64 KiB, máximo 64 KiB por mensaje):
+  cada `send` encola un mensaje entero y cada `recv` consume uno, truncando al
+  buffer del receptor y liberando el tamaño completo; una cola llena devuelve
+  `EAGAIN`/`WouldBlock`, un mensaje mayor es `EMSGSIZE` y el cierre/`shutdown`
+  produce EOF o `EPIPE` tras drenar la cola. El kernel duplica/instala los fds,
   cierra los no entregados y despierta a los waiters al escribir y cuando una
-  lectura drena capacidad (fuera de la ruta de finalización).
+  lectura drena capacidad de stream o seqpacket (fuera de la ruta de
+  finalización).
 - `recv`/`read` bloquean con `Pending::NetRead`; `send`/`write` no bloquean y
   `poll`/`epoll` se despiertan con `wake_net_waiters` cuando un `poll` de la
   pila procesa una trama o cambia la disponibilidad de un stream. `kernel`

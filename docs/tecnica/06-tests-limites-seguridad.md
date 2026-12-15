@@ -14,6 +14,8 @@ Parte de la [documentación técnica](../tecnica.md) de kernel-net.
 | `udp` | 3 | roundtrip y longitudes inválidas |
 | `tcp` | 8 | apertura/cierre activo y pasivo, `EPROTO`, cabecera |
 | `unix` | 20 | pares stream/datagram, EOF/shutdown, pathname/abstract, `listen`/`accept`, backlog, `send_to`, credenciales por segmento y datagrama, y no-bloqueo |
+| `unix/addr_tests` | 2 | `sockaddr_un` sin NUL final, NUL embebido, límite de `sun_path`, UTF-8 y `bind`/`connect` sin NUL en stream y datagram |
+| `unix/seqpacket` | 9 | límites de mensaje, truncado, metadata/credenciales/derechos, backpressure, `EMSGSIZE`, shutdown/cierre, pares y pathname/abstract, `listen`/`connect`/`accept`, backlog y errores de estado/tipo |
 | `socket` | 3 | alta/baja de descriptores, `EMFILE`, `EBADF` |
 | `netdev` | 1 | flags y valores Linux |
 | `loopback` | 5 | MTU, roundtrip, cola, down, límite |
@@ -23,7 +25,7 @@ Parte de la [documentación técnica](../tecnica.md) de kernel-net.
 | `tests/tcp_stack.rs` | 11 | handshake, datos, MSS, FIN/RST, checksum y límites |
 | `tests/tcp_server.rs` | 12 | listen/accept, SYN_RECEIVED, datos, FIN/RST, backlog y handles |
 | `tests/dhcp.rs` | 11 | DISCOVER/OFFER/REQUEST/ACK/NAK, opciones, cotas y estados |
-| **Total** | **149** | 92 unitarios + 57 de integración |
+| **Total** | **160** | 103 unitarios + 57 de integración |
 
 Los unitarios viven en `#[cfg(test)] mod tests` dentro de cada módulo. La
 integración de la pila usa `tests/support/mod.rs` como `NetDevice` fake y no
@@ -54,9 +56,15 @@ helpers propios.
   `KOBJECT_UEVENT` está limitado a los grupos 1, 2 y 3; Linux expone más bits
   de grupo pero udev/systemd solo usan esos.
 - `AF_UNIX` no materializa inodos VFS para pathnames; no guarda credenciales
-  por escritura en streams (solo en datagramas y en el `Ucred` de peer
-  conocido) y los derechos `SCM_RIGHTS` son handles opacos de `kernel-net`
-  cuya propiedad y limpieza viven en el wrapper de `kernel`.
+  por escritura en streams (solo en datagramas, mensajes seqpacket y en el
+  `Ucred` de peer conocido) y los derechos `SCM_RIGHTS` son handles opacos de
+  `kernel-net` cuya propiedad y limpieza viven en el wrapper de `kernel`.
+  `SOCK_SEQPACKET` está soportado en `AF_UNIX` (conexión, límites de mensaje,
+  truncado, credenciales/derechos por mensaje y cierre/EOF), pero no existen
+  sockets seqpacket para `AF_INET` y las colas tienen topes fijos sin
+  `SO_SNDBUF`/`SO_RCVBUF` dinámicos. Los pathnames aceptan `sockaddr_un` sin
+  NUL final; el registro sigue siendo el espacio de nombres del kernel (sin
+  inodo VFS).
 
 ## 13. Dependencias y seguridad
 

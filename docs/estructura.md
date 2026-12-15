@@ -29,6 +29,9 @@ kernel-net/
 │   ├── netdev.rs         # trait NetDevice y flags
 │   ├── loopback.rs       # LoopbackDevice
 │   ├── unix.rs           # sockets AF_UNIX: registro, canales, colas y credenciales
+│   ├── unix/
+│   │   ├── addr_tests.rs # tests de sockaddr_un y pathnames sin NUL
+│   │   └── seqpacket.rs  # canal SOCK_SEQPACKET de mensajes acotado y sus tests
 │   ├── netlink.rs        # cabeceras, sockaddr_nl, grupos KOBJECT_UEVENT y reexports
 │   └── netlink/          # socket.rs (cola, registro, envío/recepción) + tests.rs
 ├── tests/
@@ -79,7 +82,9 @@ helpers propios y no necesita red.
 | `src/socket.rs` | Trait `Socket`, `SocketAddr` y tabla de descriptores |
 | `src/netdev.rs` | Trait `NetDevice` y `NetdevFlags` |
 | `src/loopback.rs` | Implementación en memoria de `NetDevice` |
-| `src/unix.rs` | `AF_UNIX` stream/datagram: registro global `Weak` de pathname/abstract, canales y colas acotadas, `listen`/`accept`, `send_to` con origen, `Ucred`/derechos opacos por mensaje (`*_with_creds_rights`), metadatos de recepción (`recv_with_metadata`) y `peer_creds`. |
+| `src/unix.rs` | `AF_UNIX` stream/datagram/seqpacket: registro global `Weak` de pathname/abstract, canales y colas acotadas, `listen`/`accept` para stream y seqpacket, `send_to` con origen, `Ucred`/derechos opacos por mensaje (`*_with_creds_rights`), metadatos de recepción (`recv_with_metadata`) y `peer_creds`. `decode_addr` acepta pathname con NUL o sin él (usa todo `sun_path[..len]`). |
+| `src/unix/addr_tests.rs` | Tests host de `decode_addr`: pathname sin NUL, NUL embebido y límite de `sun_path`, más `bind`/`connect` pathname sin NUL en stream y datagram (el rechazo de UTF-8 inválido sigue en `unix::tests`). |
+| `src/unix/seqpacket.rs` | Canal `SOCK_SEQPACKET`: colas de mensajes por dirección (128 mensajes/64 KiB), límite de mensaje, truncado, backpressure, `shutdown`/cierre, readiness y tests unitarios del canal y de la API `UnixSocket`. |
 | `src/netlink.rs` | Cabeceras, flags, atributos y `sockaddr_nl` netlink; constantes de grupos `KOBJECT_UEVENT` (1 kernel, 2 udev, máscara 3) y reexports del socket. Sin lógica de cola. |
 | `src/netlink/socket.rs` | `NetlinkSocket`: cola acotada de datagramas con metadatos de origen/grupo/credenciales, registro global de sockets ligados por `Weak` y `(protocolo, pid)`, autobind, `EADDRINUSE`, envío usuario-usuario unicast/multicast, `broadcast_uevent` solo al grupo 1 y `recv_message`/`recv`/`peek_len`, `set_membership`/`groups_mask`. |
 | `src/netlink/tests.rs` | Tests de host de grupos 1/2/3, bind duplicado, unicast, multicast, colas llenas, cierre, credenciales de origen, `peek_len` y formato de payloads. |
@@ -114,6 +119,8 @@ lib
 ├── socket        -> addr, kernel-abi, kernel-core
 ├── netdev        -> addr, kernel-core
 ├── loopback      -> netdev, addr, kernel-core (SpinLock)
+├── unix          -> kernel-abi (Errno, Ucred), kernel-core (SpinLock)
+├── unix/seqpacket -> unix (UnixRights, err), kernel-abi, kernel-core (SpinLock)
 └── netlink       -> kernel-abi (Ucred), kernel-core
 ```
 
@@ -191,11 +198,12 @@ declara y reexporta.
 
 ## Dónde van los tests
 
-- **Unitarios**: en cada archivo, `#[cfg(test)] mod tests` (91 tests; 28 en
-  `netlink/tests.rs` y 19 en `unix.rs`).
+- **Unitarios**: en cada archivo, `#[cfg(test)] mod tests` (103 tests; 28 en
+  `netlink/tests.rs`, 20 en `unix.rs`, 2 en `unix/addr_tests.rs` y 9 en
+  `unix/seqpacket.rs`).
 - **Integración de la pila**: en `tests/` (`stack.rs`, `stack_ipv4.rs`,
   `tcp_stack.rs`, `tcp_server.rs`) con `tests/support/mod.rs` como `NetDevice`
-  fake, más `tests/dhcp.rs` sin red (57 tests; 149 en total). No requieren red
+  fake, más `tests/dhcp.rs` sin red (57 tests; 160 en total). No requieren red
   real.
 - **Fuzzing de parsers**: en la infraestructura de tests del workspace, no como
   código de producción en `src/`.
