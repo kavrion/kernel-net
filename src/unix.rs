@@ -32,6 +32,15 @@ use kernel_abi::structs::Ucred;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
+#[cfg(test)]
+mod addr_tests;
+mod seqpacket;
+
+use seqpacket::{SeqpacketChannel, SeqpacketEnd};
+pub use seqpacket::{
+    UNIX_SEQPACKET_CAPACITY, UNIX_SEQPACKET_MAX_MESSAGE, UNIX_SEQPACKET_MAX_MESSAGES,
+};
+
 /// `AF_UNIX`.
 pub const AF_UNIX: u16 = 1;
 /// `sizeof(sun_path)` in Linux's `struct sockaddr_un`.
@@ -67,6 +76,8 @@ pub enum UnixSocketType {
     Stream,
     /// `SOCK_DGRAM`.
     Datagram,
+    /// `SOCK_SEQPACKET`.
+    Seqpacket,
 }
 
 /// Opaque per-message ancillary handles carried by the `AF_UNIX` queues.
@@ -99,9 +110,11 @@ fn err(errno: Errno) -> KernelError {
 /// `bytes` must be exactly the `addrlen` supplied by userspace, starting with
 /// `sun_family`. `len <= offsetof(sun_path)` and lengths above
 /// [`SOCKADDR_UN_LEN`] are `EINVAL`; a different family is `EAFNOSUPPORT`.
-/// Pathname addresses must have a NUL inside the supplied length and valid
-/// UTF-8 (the rest of the kernel works with `String` paths); abstract names
-/// use every byte after the leading NUL.
+/// Pathname addresses stop at the first NUL inside the supplied length, or use
+/// every supplied `sun_path` byte when the caller omits the terminator (Linux
+/// accepts both forms); they must be non-empty and valid UTF-8 (the rest of
+/// the kernel works with `String` paths). Abstract names use every byte after
+/// the leading NUL.
 pub fn decode_addr(bytes: &[u8]) -> KernelResult<UnixAddr> {
     if bytes.len() < 3 || bytes.len() > SOCKADDR_UN_LEN {
         return Err(err(Errno::EINVAL));
@@ -117,7 +130,7 @@ pub fn decode_addr(bytes: &[u8]) -> KernelResult<UnixAddr> {
     let length = path
         .iter()
         .position(|byte| *byte == 0)
-        .ok_or(err(Errno::EINVAL))?;
+        .unwrap_or(path.len());
     if length == 0 {
         return Err(err(Errno::EINVAL));
     }
@@ -177,6 +190,17 @@ fn unregister(addr: &UnixAddr) {
     }
 }
 
+/// Drop the pathname registry entry for a filesystem path that was unlinked.
+///
+/// Linux keeps a live socket bound to an unlinked pathname unreachable by name
+/// while the inode is gone; removing the registry entry here lets a later
+/// `bind(2)` recreate the node and register a fresh socket immediately, even
+/// if the old socket has not been closed yet.
+pub fn remove_registered_path(path: &str) {
+    let mut registry = REGISTRY.lock();
+    registry.remove(&UnixAddr::Path(String::from(path)));
+}
+
 struct Inner {
     kind: UnixSocketType,
     state: SpinLock<State>,
@@ -205,6 +229,22 @@ impl Inner {
             state: SpinLock::new(state),
         }
     }
+
+    fn seqpacket(
+        local: Option<UnixAddr>,
+        peer: Option<UnixAddr>,
+        channel: Arc<SeqpacketChannel>,
+        side: usize,
+    ) -> Self {
+        let mut state = State::new(UnixSocketType::Seqpacket);
+        state.local = local;
+        state.peer = peer;
+        state.seqpacket = Some(SeqpacketEnd { channel, side });
+        Self {
+            kind: UnixSocketType::Seqpacket,
+            state: SpinLock::new(state),
+        }
+    }
 }
 
 impl Drop for Inner {
@@ -216,6 +256,9 @@ impl Drop for Inner {
             unregister(local);
         }
         if let Some(end) = &state.stream {
+            end.channel.close(end.side);
+        }
+        if let Some(end) = &state.seqpacket {
             end.channel.close(end.side);
         }
     }
@@ -230,6 +273,7 @@ struct State {
     peer_creds: Ucred,
     listener: Option<Listener>,
     stream: Option<StreamEnd>,
+    seqpacket: Option<SeqpacketEnd>,
     datagram: Option<Datagram>,
 }
 
@@ -244,6 +288,7 @@ impl State {
             peer_creds: Ucred::default(),
             listener: None,
             stream: None,
+            seqpacket: None,
             datagram: (kind == UnixSocketType::Datagram).then(Datagram::new),
         }
     }
@@ -408,6 +453,30 @@ impl StreamChannel {
         Ok(Some((copied, rights, creds.unwrap_or_default())))
     }
 
+    /// Copy up to `buf.len()` queued bytes without consuming them.
+    fn peek(&self, side: usize, buf: &mut [u8]) -> KernelResult<Option<usize>> {
+        let state = self.state.lock();
+        if state.read_shutdown[side] {
+            return Ok(Some(0));
+        }
+        if state.queued[side] == 0 {
+            if state.closed[1 - side] || state.write_shutdown[1 - side] {
+                return Ok(Some(0));
+            }
+            return Ok(None);
+        }
+        let mut copied = 0;
+        for segment in state.queues[side].iter() {
+            if copied >= buf.len() {
+                break;
+            }
+            let take = (buf.len() - copied).min(segment.data.len());
+            buf[copied..copied + take].copy_from_slice(&segment.data[..take]);
+            copied += take;
+        }
+        Ok(Some(copied))
+    }
+
     /// Pop up to `buf.len()` bytes destined to `side`, dropping any rights.
     fn recv(&self, side: usize, buf: &mut [u8]) -> KernelResult<Option<usize>> {
         let result = self.recv_with_rights(side, buf)?;
@@ -532,6 +601,16 @@ impl UnixSocket {
                 };
                 (first, second)
             }
+            UnixSocketType::Seqpacket => {
+                let channel = Arc::new(SeqpacketChannel::new());
+                let first = Self {
+                    inner: Arc::new(Inner::seqpacket(None, None, Arc::clone(&channel), 0)),
+                };
+                let second = Self {
+                    inner: Arc::new(Inner::seqpacket(None, None, channel, 1)),
+                };
+                (first, second)
+            }
             UnixSocketType::Datagram => {
                 let first = Self::new(kind);
                 let second = Self::new(kind);
@@ -578,6 +657,7 @@ impl UnixSocket {
         let state = self.inner.state.lock();
         match self.inner.kind {
             UnixSocketType::Stream => state.stream.is_some(),
+            UnixSocketType::Seqpacket => state.seqpacket.is_some(),
             UnixSocketType::Datagram => state
                 .datagram
                 .as_ref()
@@ -598,7 +678,11 @@ impl UnixSocket {
     pub fn bind(&self, addr: UnixAddr) -> KernelResult<()> {
         {
             let state = self.inner.state.lock();
-            if state.local.is_some() || state.stream.is_some() || state.listener.is_some() {
+            if state.local.is_some()
+                || state.stream.is_some()
+                || state.seqpacket.is_some()
+                || state.listener.is_some()
+            {
                 return Err(err(Errno::EINVAL));
             }
         }
@@ -617,19 +701,23 @@ impl UnixSocket {
         Ok(())
     }
 
-    /// Put a bound `SOCK_STREAM` socket in passive mode.
+    /// Put a bound connection-oriented socket (`SOCK_STREAM` or
+    /// `SOCK_SEQPACKET`) in passive mode.
     ///
     /// Datagram sockets are `EOPNOTSUPP`; an unbound socket is `EINVAL`, as in
     /// this phase the attacker-controlled abstract autobind is not modelled.
     pub fn listen(&self, backlog: usize) -> KernelResult<()> {
-        if self.kind() != UnixSocketType::Stream {
+        if !matches!(
+            self.kind(),
+            UnixSocketType::Stream | UnixSocketType::Seqpacket
+        ) {
             return Err(err(Errno::EOPNOTSUPP));
         }
         let mut state = self.inner.state.lock();
         if state.listener.is_some() {
             return Ok(());
         }
-        if state.stream.is_some() {
+        if state.stream.is_some() || state.seqpacket.is_some() {
             return Err(err(Errno::EINVAL));
         }
         if state.local.is_none() {
@@ -656,6 +744,7 @@ impl UnixSocket {
     pub fn connect_with_creds(&self, addr: &UnixAddr, creds: Ucred) -> KernelResult<()> {
         match self.kind() {
             UnixSocketType::Stream => self.connect_stream(addr, creds),
+            UnixSocketType::Seqpacket => self.connect_seqpacket(addr, creds),
             UnixSocketType::Datagram => self.connect_datagram(addr),
         }
     }
@@ -721,6 +810,52 @@ impl UnixSocket {
         Ok(())
     }
 
+    fn connect_seqpacket(&self, addr: &UnixAddr, creds: Ucred) -> KernelResult<()> {
+        let client_local = {
+            let state = self.inner.state.lock();
+            if state.seqpacket.is_some() {
+                return Err(err(Errno::EISCONN));
+            }
+            if state.listener.is_some() {
+                return Err(err(Errno::EINVAL));
+            }
+            state.local.clone()
+        };
+        let target = lookup(addr).ok_or(err(Errno::ECONNREFUSED))?;
+        if target.kind != UnixSocketType::Seqpacket {
+            return Err(err(Errno::EPROTOTYPE));
+        }
+        let channel = Arc::new(SeqpacketChannel::new());
+        let server_creds;
+        {
+            let mut target_state = target.state.lock();
+            let server_local = target_state.local.clone();
+            server_creds = target_state.owner_creds;
+            let Some(listener) = target_state.listener.as_mut() else {
+                return Err(err(Errno::ECONNREFUSED));
+            };
+            if listener.pending.len() >= listener.backlog {
+                return Err(err(Errno::EAGAIN));
+            }
+            let server = Arc::new(Inner::seqpacket(
+                server_local,
+                client_local,
+                Arc::clone(&channel),
+                1,
+            ));
+            server.state.lock().peer_creds = creds;
+            listener.pending.push_back(server);
+        }
+        let mut state = self.inner.state.lock();
+        if state.seqpacket.is_some() {
+            return Err(err(Errno::EISCONN));
+        }
+        state.seqpacket = Some(SeqpacketEnd { channel, side: 0 });
+        state.peer = Some(addr.clone());
+        state.peer_creds = server_creds;
+        Ok(())
+    }
+
     fn connect_datagram(&self, addr: &UnixAddr) -> KernelResult<()> {
         let target = lookup(addr).ok_or(err(Errno::ECONNREFUSED))?;
         if target.kind != UnixSocketType::Datagram {
@@ -758,6 +893,14 @@ impl UnixSocket {
         Ok((Arc::clone(&end.channel), end.side))
     }
 
+    fn seqpacket_end(&self) -> KernelResult<(Arc<SeqpacketChannel>, usize)> {
+        let state = self.inner.state.lock();
+        let Some(end) = state.seqpacket.as_ref() else {
+            return Err(err(Errno::ENOTCONN));
+        };
+        Ok((Arc::clone(&end.channel), end.side))
+    }
+
     /// Send bytes on a connected stream or one datagram to the connected peer.
     pub fn send(&self, data: &[u8]) -> KernelResult<usize> {
         self.send_with_creds_rights(data, Ucred::default(), Vec::new())
@@ -782,6 +925,10 @@ impl UnixSocket {
         match self.kind() {
             UnixSocketType::Stream => {
                 let (channel, side) = self.stream_end()?;
+                channel.send(side, data, rights, creds)
+            }
+            UnixSocketType::Seqpacket => {
+                let (channel, side) = self.seqpacket_end()?;
                 channel.send(side, data, rights, creds)
             }
             UnixSocketType::Datagram => {
@@ -853,6 +1000,10 @@ impl UnixSocket {
                 let (channel, side) = self.stream_end()?;
                 channel.recv(side, buf)
             }
+            UnixSocketType::Seqpacket => {
+                let (channel, side) = self.seqpacket_end()?;
+                channel.recv(side, buf)
+            }
             UnixSocketType::Datagram => {
                 let envelope = {
                     let mut state = self.inner.state.lock();
@@ -888,6 +1039,19 @@ impl UnixSocket {
                     rights,
                     len,
                     truncated: false,
+                }))
+            }
+            UnixSocketType::Seqpacket => {
+                let (channel, side) = self.seqpacket_end()?;
+                let Some(dequeued) = channel.recv_metadata(side, buf)? else {
+                    return Ok(None);
+                };
+                Ok(Some(UnixReceived {
+                    source: None,
+                    creds: dequeued.creds,
+                    rights: dequeued.rights,
+                    len: dequeued.len,
+                    truncated: dequeued.truncated,
                 }))
             }
             UnixSocketType::Datagram => {
@@ -947,7 +1111,36 @@ impl UnixSocket {
                 channel.shutdown(side, how);
                 Ok(())
             }
+            UnixSocketType::Seqpacket => {
+                let (channel, side) = self.seqpacket_end()?;
+                channel.shutdown(side, how);
+                Ok(())
+            }
             UnixSocketType::Datagram => Ok(()),
+        }
+    }
+
+    /// Copy queued data without consuming it (`MSG_PEEK`).
+    pub fn peek(&self, buf: &mut [u8]) -> KernelResult<Option<usize>> {
+        match self.kind() {
+            UnixSocketType::Stream => {
+                let (channel, side) = self.stream_end()?;
+                channel.peek(side, buf)
+            }
+            UnixSocketType::Seqpacket => {
+                let (channel, side) = self.seqpacket_end()?;
+                channel.peek(side, buf)
+            }
+            UnixSocketType::Datagram => {
+                let state = self.inner.state.lock();
+                let Some(datagram) = state.datagram.as_ref() else {
+                    return Err(err(Errno::EINVAL));
+                };
+                let Some(envelope) = datagram.rx.front() else {
+                    return Ok(None);
+                };
+                Ok(Some(copy_datagram(buf, &envelope.data)))
+            }
         }
     }
 
@@ -955,6 +1148,16 @@ impl UnixSocket {
     pub fn readable(&self) -> bool {
         match self.kind() {
             UnixSocketType::Stream => match self.stream_end() {
+                Ok((channel, side)) => channel.readable(side),
+                Err(_) => self
+                    .inner
+                    .state
+                    .lock()
+                    .listener
+                    .as_ref()
+                    .is_some_and(|listener| !listener.pending.is_empty()),
+            },
+            UnixSocketType::Seqpacket => match self.seqpacket_end() {
                 Ok((channel, side)) => channel.readable(side),
                 Err(_) => self
                     .inner
@@ -980,6 +1183,9 @@ impl UnixSocket {
             UnixSocketType::Stream => self
                 .stream_end()
                 .is_ok_and(|(channel, side)| channel.writable(side)),
+            UnixSocketType::Seqpacket => self
+                .seqpacket_end()
+                .is_ok_and(|(channel, side)| channel.writable(side)),
             UnixSocketType::Datagram => true,
         }
     }
@@ -989,6 +1195,9 @@ impl UnixSocket {
         match self.kind() {
             UnixSocketType::Stream => self
                 .stream_end()
+                .is_ok_and(|(channel, side)| channel.peer_closed(side)),
+            UnixSocketType::Seqpacket => self
+                .seqpacket_end()
                 .is_ok_and(|(channel, side)| channel.peer_closed(side)),
             UnixSocketType::Datagram => false,
         }
@@ -1144,9 +1353,9 @@ mod tests {
         wrong_family[0..2].copy_from_slice(&2u16.to_ne_bytes());
         assert_eq!(decode_addr(&wrong_family), Err(err(Errno::EAFNOSUPPORT)));
 
-        let mut missing_nul = Vec::from([AF_UNIX.to_ne_bytes()[0], 0, b'x']);
-        missing_nul.resize(SOCKADDR_UN_LEN, b'y');
-        assert_eq!(decode_addr(&missing_nul), Err(err(Errno::EINVAL)));
+        let mut invalid_utf8 = Vec::from(AF_UNIX.to_ne_bytes());
+        invalid_utf8.push(0xff);
+        assert_eq!(decode_addr(&invalid_utf8), Err(err(Errno::EINVAL)));
 
         let empty = [AF_UNIX.to_ne_bytes()[0], 0, 0];
         assert_eq!(decode_addr(&empty).unwrap(), UnixAddr::Abstract(Vec::new()));

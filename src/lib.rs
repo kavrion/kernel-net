@@ -18,8 +18,10 @@
 //! - `AF_UNIX` socket pairs, pathname/abstract names, stream listeners and
 //!   datagram delivery ([`unix`]);
 //! - `AF_NETLINK` socket state for `NETLINK_ROUTE`/`NETLINK_KOBJECT_UEVENT`:
-//!   bind bookkeeping, a bounded per-socket uevent queue, multicast delivery
-//!   to the kernel group and discard-only sends ([`netlink`]).
+//!   bind bookkeeping, bounded per-socket queues, multicast delivery, route
+//!   request handling (GETLINK/GETADDR/GETROUTE plus link/address mutations),
+//!   a pluggable route inventory with default loopback and hotplug broadcasts
+//!   ([`netlink`]).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
@@ -50,7 +52,11 @@ pub use ethernet::{ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader};
 pub use ipv4::{IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, Ipv4Header};
 pub use loopback::LoopbackDevice;
 pub use netdev::{NetDevice, NetdevFlags};
-pub use netlink::{NetlinkProtocol, NetlinkSocketType, NlMsgFlags, NlMsgHeader};
+pub use netlink::{
+    NetlinkProtocol, NetlinkSocketType, NlMsgFlags, NlMsgHeader, RouteAddr, RouteIp, RouteLink,
+    RouteProvider, RouteSnapshot, broadcast_route_addr, broadcast_route_link, clear_route_provider,
+    route_snapshot, set_route_provider,
+};
 pub use socket::{AddressFamily, Socket, SocketAddr, SocketTable, SocketType};
 pub use stack::{NetConfig, NetStack, TcpAccepted};
 pub use tcp::{TcpConnection, TcpEvent, TcpHeader, TcpState};

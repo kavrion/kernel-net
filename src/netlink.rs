@@ -4,7 +4,12 @@
 //! that every family shares, plus the [`NetlinkSocket`] state behind
 //! `socket(AF_NETLINK, ...)`. `NETLINK_ROUTE` and `NETLINK_KOBJECT_UEVENT`
 //! share bind bookkeeping, bounded per-socket queues and user-to-user
-//! unicast/multicast delivery. `NETLINK_KOBJECT_UEVENT` accepts bind masks
+//! unicast/multicast delivery. `NETLINK_ROUTE` also handles kernel requests
+//! (`RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE`, `RTM_NEWLINK`, `RTM_SETLINK`,
+//! `RTM_NEWADDR`, `RTM_DELADDR`), serves a pluggable inventory with a default
+//! loopback interface, and broadcasts link/address hotplug notifications to
+//! sockets subscribed to `RTNLGRP_LINK`, `RTNLGRP_IPV4_IFADDR` and
+//! `RTNLGRP_IPV6_IFADDR`. `NETLINK_KOBJECT_UEVENT` accepts bind masks
 //! with the kernel group 1 and the udev group 2 (and their combination) and
 //! carries the raw uevent payload format consumed by udev/systemd:
 //!
@@ -35,8 +40,24 @@
 
 use kernel_core::{KernelError, KernelResult};
 
+mod route;
 mod socket;
 
+pub use route::{
+    AF_INET, AF_INET6, AF_UNSPEC, ARPHRD_ETHER, ARPHRD_LOOPBACK, DEFAULT_LOOPBACK_IFINDEX,
+    DEFAULT_LOOPBACK_KIND, DEFAULT_LOOPBACK_MTU, DEFAULT_LOOPBACK_NAME, DEFAULT_LOOPBACK_TXQLEN,
+    IF_OPER_DORMANT, IF_OPER_DOWN, IF_OPER_LOWERLAYERDOWN, IF_OPER_NOTPRESENT, IF_OPER_TESTING,
+    IF_OPER_UNKNOWN, IF_OPER_UP, IFA_ADDRESS, IFA_BROADCAST, IFA_CACHEINFO, IFA_CACHEINFO_LEN,
+    IFA_LABEL, IFA_LOCAL, IFA_UNSPEC, IFF_BROADCAST, IFF_DEBUG, IFF_DORMANT, IFF_DYNAMIC, IFF_ECHO,
+    IFF_LOOPBACK, IFF_LOWER_UP, IFF_MASTER, IFF_MULTICAST, IFF_NOARP, IFF_NOTRAILERS,
+    IFF_POINTOPOINT, IFF_PORTSEL, IFF_PROMISC, IFF_RUNNING, IFF_SLAVE, IFF_UP, IFLA_ADDRESS,
+    IFLA_IFALIAS, IFLA_IFNAME, IFLA_INFO_KIND, IFLA_INFO_UNSPEC, IFLA_LINKINFO, IFLA_MTU,
+    IFLA_OPERSTATE, IFLA_TXQLEN, IFLA_UNSPEC, IfAddrMsg, IfInfoMsg, LOOPBACK_CHANGE_MASK,
+    LOOPBACK_FLAGS, RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE,
+    RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV6_IFADDR, RTNLGRP_LINK, RouteAddr, RouteIp, RouteLink,
+    RouteProvider, RouteSnapshot, broadcast_route_addr, broadcast_route_link, clear_route_provider,
+    route_snapshot, set_route_provider,
+};
 pub use socket::{
     MAX_QUEUED_BYTES, MAX_QUEUED_MESSAGES, NetlinkReceived, NetlinkSocket, broadcast_uevent,
 };
@@ -67,6 +88,18 @@ pub const NLMSG_MIN_TYPE: u16 = 16;
 pub const RTM_NEWLINK: u16 = 16;
 pub const RTM_DELLINK: u16 = 17;
 pub const RTM_GETLINK: u16 = 18;
+pub const RTM_SETLINK: u16 = 19;
+pub const RTM_NEWADDR: u16 = 20;
+pub const RTM_DELADDR: u16 = 21;
+pub const RTM_GETADDR: u16 = 22;
+pub const RTM_NEWROUTE: u16 = 24;
+pub const RTM_DELROUTE: u16 = 25;
+pub const RTM_GETROUTE: u16 = 26;
+
+/// `NLA_F_NESTED`, `NLA_F_NET_BYTEORDER` and the attribute type mask.
+pub const NLA_F_NESTED: u16 = 0x8000;
+pub const NLA_F_NET_BYTEORDER: u16 = 0x4000;
+pub const NLA_TYPE_MASK: u16 = !(NLA_F_NESTED | NLA_F_NET_BYTEORDER);
 
 /// Round `len` up to the netlink alignment.
 pub fn align(len: usize) -> usize {
@@ -126,6 +159,7 @@ impl NlMsgFlags {
     pub const DUMP_FILTERED: Self = Self(0x20);
     pub const ROOT: Self = Self(0x100);
     pub const MATCH: Self = Self(0x200);
+    pub const DUMP: Self = Self(0x300);
 
     pub const fn empty() -> Self {
         Self(0)
@@ -301,6 +335,9 @@ pub const KOBJECT_UEVENT_KERNEL_GROUP: u32 = 1;
 pub const KOBJECT_UEVENT_UDEV_GROUP: u32 = 2;
 /// Accepted group mask for `NETLINK_KOBJECT_UEVENT`.
 pub const KOBJECT_UEVENT_GROUPS: u32 = KOBJECT_UEVENT_KERNEL_GROUP | KOBJECT_UEVENT_UDEV_GROUP;
+
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests;
