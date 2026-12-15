@@ -1,8 +1,8 @@
 # kernel-net — documentación técnica
 
 **Versión:** 0.4 · **Estado:** pila IPv4 mínima con ARP, ICMP echo, UDP y TCP
-cliente/servidor pasivo, más un núcleo de cliente DHCP; 106 tests de host
-(49 unitarios y 57 de integración).
+cliente/servidor pasivo, `AF_UNIX` con credenciales por segmento y datagrama, netlink con
+grupos/cola/envío usuario-usuario y un núcleo de cliente DHCP; 149 tests de host (92 unitarios y 57 de integración).
 
 Este archivo es el índice de la documentación técnica. El contenido de diseño
 vive en `docs/tecnica/`, una página por tema; cada página conserva la

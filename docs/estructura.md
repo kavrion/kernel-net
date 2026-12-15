@@ -28,7 +28,9 @@ kernel-net/
 │   ├── socket.rs         # trait Socket y SocketTable
 │   ├── netdev.rs         # trait NetDevice y flags
 │   ├── loopback.rs       # LoopbackDevice
-│   └── netlink/          # netlink.rs (cabeceras) + tests.rs
+│   ├── unix.rs           # sockets AF_UNIX: registro, canales, colas y credenciales
+│   ├── netlink.rs        # cabeceras, sockaddr_nl, grupos KOBJECT_UEVENT y reexports
+│   └── netlink/          # socket.rs (cola, registro, envío/recepción) + tests.rs
 ├── tests/
 │   ├── support/
 │   │   └── mod.rs        # NetDevice fake y helpers de frames
@@ -77,8 +79,10 @@ helpers propios y no necesita red.
 | `src/socket.rs` | Trait `Socket`, `SocketAddr` y tabla de descriptores |
 | `src/netdev.rs` | Trait `NetDevice` y `NetdevFlags` |
 | `src/loopback.rs` | Implementación en memoria de `NetDevice` |
-| `src/netlink.rs` | Cabeceras, flags y atributos netlink; `NetlinkSocket` con cola acotada, multicast al grupo kernel 1, registro de `Weak` y `recv`. |
-| `src/netlink/tests.rs` | Tests de host de la cola, multicast, overflow y formato de payloads. |
+| `src/unix.rs` | `AF_UNIX` stream/datagram: registro global `Weak` de pathname/abstract, canales y colas acotadas, `listen`/`accept`, `send_to` con origen, `Ucred`/derechos opacos por mensaje (`*_with_creds_rights`), metadatos de recepción (`recv_with_metadata`) y `peer_creds`. |
+| `src/netlink.rs` | Cabeceras, flags, atributos y `sockaddr_nl` netlink; constantes de grupos `KOBJECT_UEVENT` (1 kernel, 2 udev, máscara 3) y reexports del socket. Sin lógica de cola. |
+| `src/netlink/socket.rs` | `NetlinkSocket`: cola acotada de datagramas con metadatos de origen/grupo/credenciales, registro global de sockets ligados por `Weak` y `(protocolo, pid)`, autobind, `EADDRINUSE`, envío usuario-usuario unicast/multicast, `broadcast_uevent` solo al grupo 1 y `recv_message`/`recv`/`peek_len`, `set_membership`/`groups_mask`. |
+| `src/netlink/tests.rs` | Tests de host de grupos 1/2/3, bind duplicado, unicast, multicast, colas llenas, cierre, credenciales de origen, `peek_len` y formato de payloads. |
 | `tests/support/mod.rs` | `NetDevice` fake con cola de envío/recepción y constructores de frames |
 | `tests/stack.rs` | Integración de ARP, ICMP, UDP y API pública de `NetStack` |
 | `tests/stack_ipv4.rs` | Integración de IPv4, checksums, gateway y broadcast |
@@ -110,7 +114,7 @@ lib
 ├── socket        -> addr, kernel-abi, kernel-core
 ├── netdev        -> addr, kernel-core
 ├── loopback      -> netdev, addr, kernel-core (SpinLock)
-└── netlink       -> kernel-core
+└── netlink       -> kernel-abi (Ucred), kernel-core
 ```
 
 Regla: sin ciclos. `addr` y `checksum` son la base; `socket`/`netdev`/`loopback`
@@ -168,13 +172,17 @@ descriptor. `stack` es la única pieza que conoce todos los protocolos y el
 
 ### Una familia netlink
 
-`netlink.rs` ya implementa el socket y la familia `KOBJECT_UEVENT`; el
-productor hotplug y los atributos de `ROUTE` siguen pendientes. Si crece,
-convierte `netlink.rs` en `netlink/mod.rs` + `netlink/route.rs`,
-`netlink/uevent.rs`, etc. `mod.rs` solo declara y despacha.
+`netlink.rs` mantiene las cabeceras, `sockaddr_nl` y las constantes de grupo;
+`netlink/socket.rs` concentra el estado del socket, la cola acotada, el registro
+global de puertos ligados (con `Drop` y poda de `Weak`) y el despacho
+unicast/multicast. `KOBJECT_UEVENT` y `ROUTE` comparten ese motor; el productor
+hotplug y los atributos de `ROUTE` siguen pendientes. Si crece, separa
+`netlink/{route,uevent}.rs` manteniendo `netlink.rs` como módulo raíz que
+declara y reexporta.
 - Mantén el parseo de cabeceras/atributos en el módulo común y las familias en
   submódulos.
-- No registres familias globales sin un plan de ciclo de vida.
+- El único estado global es el registro de sockets ligados; toda alta tiene su
+  baja en `Drop` y las entradas muertas se podan en cada operación.
 
 ### Un checksum nuevo
 
@@ -183,10 +191,11 @@ convierte `netlink.rs` en `netlink/mod.rs` + `netlink/route.rs`,
 
 ## Dónde van los tests
 
-- **Unitarios**: en cada archivo, `#[cfg(test)] mod tests` (49 tests).
+- **Unitarios**: en cada archivo, `#[cfg(test)] mod tests` (91 tests; 28 en
+  `netlink/tests.rs` y 19 en `unix.rs`).
 - **Integración de la pila**: en `tests/` (`stack.rs`, `stack_ipv4.rs`,
   `tcp_stack.rs`, `tcp_server.rs`) con `tests/support/mod.rs` como `NetDevice`
-  fake, más `tests/dhcp.rs` sin red (57 tests; 106 en total). No requieren red
+  fake, más `tests/dhcp.rs` sin red (57 tests; 149 en total). No requieren red
   real.
 - **Fuzzing de parsers**: en la infraestructura de tests del workspace, no como
   código de producción en `src/`.
@@ -212,8 +221,9 @@ convierte `netlink.rs` en `netlink/mod.rs` + `netlink/route.rs`,
   responsabilidad (`stack/`, `udp/`, `tcp/`, `netlink/`) con `mod.rs` que solo
   declare y reexporte.
 - `stack.rs` ronda 530 líneas, `stack/tcp.rs` 591, `dhcp.rs` 574,
-  `stack/tcp/server.rs` 340 y `stack/tcp/segment.rs` 151; todos quedan por
-  debajo del límite blando. Si crece TCP, el siguiente corte natural es
+  `stack/tcp/server.rs` 340, `netlink/socket.rs` 489, `netlink.rs` 302,
+  `netlink/tests.rs` 538 y `stack/tcp/segment.rs` 151; todos quedan por debajo
+  del límite blando. Si crece TCP, el siguiente corte natural es
   `stack/tcp/{state,segment}.rs`.
 - `#[repr(C)]` para cabeceras ABI; tests de `size_of`/`offset_of` cuando
   aplique.

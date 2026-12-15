@@ -17,7 +17,8 @@ kernel (syscall/fd/process)
                                loopback en este crate)
 
 módulos independientes: addr, checksum, ethernet, arp, ipv4, udp, tcp,
-dhcp (códec/estado puro), socket (SocketTable), netdev, loopback, netlink
+dhcp (códec/estado puro), socket (SocketTable), netdev, loopback, unix
+(AF_UNIX), netlink (cabeceras + socket/registro)
 ```
 
 `NetStack<D>` es el pipeline real: recibe frames de `D::recv` en `poll`, los
@@ -50,7 +51,8 @@ la hace `kernel::net` con sus propios puertos UDP/TCP y `FdObject::Socket`.
 | `socket` | Trait `Socket`, direcciones y tabla de descriptores |
 | `netdev` | Trait `NetDevice` y flags `IFF_*` |
 | `loopback` | Interfaz `lo` en memoria |
-| `netlink` | `nlmsghdr`, `nlattr` y alineación |
+| `unix` | `sockaddr_un`, registro pathname/abstract, sockets stream/datagram y credenciales por segmento y datagrama |
+| `netlink` | `nlmsghdr`, `nlattr`, `sockaddr_nl`, grupos `KOBJECT_UEVENT`, socket con cola/registro, envío unicast/multicast y membresía (`netlink/socket.rs`) |
 
 `lib.rs` solo declara módulos y reexporta la API pública; no contiene lógica.
 

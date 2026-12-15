@@ -9,18 +9,26 @@
 //!
 //! Pathname sockets do not create a filesystem node; the registry is the
 //! kernel-side namespace. A later phase can materialize the inode when the VFS
-//! grows `S_IFSOCK` nodes. Datagrams keep message boundaries; streams expose a
-//! bounded queue and report EOF when the peer closes or shuts down its write
-//! side. There is no credential or file-descriptor passing here; `SCM_RIGHTS`,
-//! `SO_PEERCRED` and `SO_PASSCRED` delivery live above this module and stay
-//! unsupported (`SO_PASSCRED` is only stored as a socket option).
+//! grows `S_IFSOCK` nodes. Datagrams keep message boundaries and carry the
+//! explicit sender `Ucred` passed through `send_with_creds`/
+//! `send_to_with_creds` (the plain `send`/`send_to` methods store the default
+//! zero credentials) plus opaque [`UnixRights`] handles through the `*_rights`
+//! variants; `recv_with_metadata` returns the source address, credentials,
+//! rights, byte count and datagram truncation. Streams expose a bounded byte
+//! channel and attach rights and sender credentials to the first byte of the
+//! first segment consumed by a read; later segments carrying rights are
+//! deferred so their metadata is not lost. `SO_PASSCRED` gating and hidden descriptor duplication/install
+//! live in the `kernel` wrapper; `SO_PEERCRED` reads the owner/peer `Ucred`
+//! tracked here (zero when unknown).
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::any::Any;
 
 use kernel_abi::Errno;
+use kernel_abi::structs::Ucred;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
@@ -59,6 +67,27 @@ pub enum UnixSocketType {
     Stream,
     /// `SOCK_DGRAM`.
     Datagram,
+}
+
+/// Opaque per-message ancillary handles carried by the `AF_UNIX` queues.
+///
+/// The kernel layer stores an `Arc` to a payload whose `Drop` releases any
+/// hidden descriptor duplicates; this crate only moves the handle with the
+/// data so dropped/truncated messages never leak it.
+pub type UnixRights = Arc<dyn Any + Send + Sync>;
+
+/// One received `AF_UNIX` message with its ancillary metadata.
+pub struct UnixReceived {
+    /// Sender address for datagrams, `None` for streams.
+    pub source: Option<UnixAddr>,
+    /// Sender credentials of the first byte (stream) or datagram sender.
+    pub creds: Ucred,
+    /// `SCM_RIGHTS` payload handles attached by the sender.
+    pub rights: Vec<UnixRights>,
+    /// Bytes copied into the caller buffer.
+    pub len: usize,
+    /// Whether the datagram payload was longer than the caller buffer.
+    pub truncated: bool,
 }
 
 fn err(errno: Errno) -> KernelError {
@@ -197,6 +226,8 @@ struct State {
     peer: Option<UnixAddr>,
     registered: bool,
     nonblock: bool,
+    owner_creds: Ucred,
+    peer_creds: Ucred,
     listener: Option<Listener>,
     stream: Option<StreamEnd>,
     datagram: Option<Datagram>,
@@ -209,6 +240,8 @@ impl State {
             peer: None,
             registered: false,
             nonblock: false,
+            owner_creds: Ucred::default(),
+            peer_creds: Ucred::default(),
             listener: None,
             stream: None,
             datagram: (kind == UnixSocketType::Datagram).then(Datagram::new),
@@ -244,7 +277,15 @@ impl Datagram {
 
 struct Envelope {
     source: Option<UnixAddr>,
+    creds: Ucred,
+    rights: Vec<UnixRights>,
     data: Vec<u8>,
+}
+
+struct StreamSegment {
+    data: Vec<u8>,
+    rights: Vec<UnixRights>,
+    creds: Ucred,
 }
 
 struct StreamChannel {
@@ -252,7 +293,7 @@ struct StreamChannel {
 }
 
 struct ChannelState {
-    queues: [VecDeque<Vec<u8>>; 2],
+    queues: [VecDeque<StreamSegment>; 2],
     queued: [usize; 2],
     write_shutdown: [bool; 2],
     read_shutdown: [bool; 2],
@@ -273,78 +314,136 @@ impl StreamChannel {
     }
 
     /// Queue `data` for the peer of `side`, returning the accepted prefix.
-    fn send(&self, side: usize, data: &[u8]) -> KernelResult<usize> {
+    fn send(
+        &self,
+        side: usize,
+        data: &[u8],
+        rights: Vec<UnixRights>,
+        creds: Ucred,
+    ) -> KernelResult<usize> {
         let other = 1 - side;
         let mut state = self.state.lock();
         if state.closed[other] || state.write_shutdown[side] || state.read_shutdown[other] {
+            drop(state);
             return Err(err(Errno::EPIPE));
         }
         if data.is_empty() {
+            drop(state);
             return Ok(0);
         }
         let space = UNIX_STREAM_CAPACITY.saturating_sub(state.queued[other]);
         if space == 0 {
+            drop(state);
             return Err(KernelError::WouldBlock);
         }
         let take = data.len().min(space);
-        state.queues[other].push_back(data[..take].to_vec());
+        state.queues[other].push_back(StreamSegment {
+            data: data[..take].to_vec(),
+            rights,
+            creds,
+        });
         state.queued[other] += take;
         Ok(take)
     }
 
-    /// Pop up to `buf.len()` bytes destined to `side`.
+    /// Pop up to `buf.len()` bytes destined to `side` together with the
+    /// rights and sender credentials attached to the first byte of this read.
     ///
     /// `Ok(None)` means the queue is empty and the peer is still open;
-    /// `Ok(Some(0))` is EOF after a peer close or write shutdown.
-    fn recv(&self, side: usize, buf: &mut [u8]) -> KernelResult<Option<usize>> {
+    /// `Ok(Some((0, ...)))` is EOF after a peer close or write shutdown.
+    fn recv_with_rights(
+        &self,
+        side: usize,
+        buf: &mut [u8],
+    ) -> KernelResult<Option<(usize, Vec<UnixRights>, Ucred)>> {
         let mut state = self.state.lock();
         if state.read_shutdown[side] {
-            return Ok(Some(0));
+            return Ok(Some((0, Vec::new(), Ucred::default())));
         }
         if state.queued[side] == 0 {
             if state.closed[1 - side] || state.write_shutdown[1 - side] {
-                return Ok(Some(0));
+                return Ok(Some((0, Vec::new(), Ucred::default())));
             }
             return Ok(None);
         }
+        let mut rights = Vec::new();
+        let mut creds = None;
         let mut copied = 0;
         while copied < buf.len() {
-            let Some(front) = state.queues[side].front() else {
-                break;
-            };
-            let take = (buf.len() - copied).min(front.len());
-            buf[copied..copied + take].copy_from_slice(&front[..take]);
-            let finished = take == front.len();
+            let finished;
+            let take;
+            {
+                let Some(front) = state.queues[side].front_mut() else {
+                    break;
+                };
+                if !front.rights.is_empty() {
+                    // Ancillary data belongs to the first byte. If an earlier
+                    // segment already supplied bytes, defer this segment so its
+                    // rights reach the next read instead of being lost.
+                    if copied > 0 {
+                        break;
+                    }
+                    rights.append(&mut front.rights);
+                }
+                if front.data.is_empty() {
+                    state.queues[side].pop_front();
+                    continue;
+                }
+                if creds.is_none() {
+                    creds = Some(front.creds);
+                }
+                take = (buf.len() - copied).min(front.data.len());
+                buf[copied..copied + take].copy_from_slice(&front.data[..take]);
+                finished = take == front.data.len();
+                if !finished {
+                    front.data.drain(..take);
+                }
+            }
+            copied += take;
+            state.queued[side] -= take;
             if finished {
                 state.queues[side].pop_front();
-            } else {
-                state.queues[side][0].drain(..take);
             }
-            state.queued[side] -= take;
-            copied += take;
         }
-        Ok(Some(copied))
+        Ok(Some((copied, rights, creds.unwrap_or_default())))
+    }
+
+    /// Pop up to `buf.len()` bytes destined to `side`, dropping any rights.
+    fn recv(&self, side: usize, buf: &mut [u8]) -> KernelResult<Option<usize>> {
+        let result = self.recv_with_rights(side, buf)?;
+        Ok(result.map(|(copied, rights, _creds)| {
+            drop(rights);
+            copied
+        }))
     }
 
     fn shutdown(&self, side: usize, how: u8) {
-        let mut state = self.state.lock();
-        if how == 0 || how == 2 {
-            state.read_shutdown[side] = true;
-            state.queued[side] = 0;
-            state.queues[side].clear();
+        let mut dropped: VecDeque<StreamSegment> = VecDeque::new();
+        {
+            let mut state = self.state.lock();
+            if how == 0 || how == 2 {
+                state.read_shutdown[side] = true;
+                state.queued[side] = 0;
+                dropped = core::mem::take(&mut state.queues[side]);
+            }
+            if how == 1 || how == 2 {
+                state.write_shutdown[side] = true;
+            }
         }
-        if how == 1 || how == 2 {
-            state.write_shutdown[side] = true;
-        }
+        drop(dropped);
     }
 
     fn close(&self, side: usize) {
-        let mut state = self.state.lock();
-        if !state.closed[side] {
-            state.closed[side] = true;
-            state.queued[side] = 0;
-            state.queues[side].clear();
+        let mut dropped: VecDeque<StreamSegment> = VecDeque::new();
+        {
+            let mut state = self.state.lock();
+            if !state.closed[side] {
+                state.closed[side] = true;
+                state.queued[side] = 0;
+                dropped = core::mem::take(&mut state.queues[side]);
+            }
         }
+        drop(dropped);
     }
 
     fn readable(&self, side: usize) -> bool {
@@ -369,19 +468,29 @@ impl StreamChannel {
     }
 }
 
-fn deliver(target: &Arc<Inner>, source: Option<UnixAddr>, data: &[u8]) -> KernelResult<usize> {
+fn deliver(
+    target: &Arc<Inner>,
+    source: Option<UnixAddr>,
+    creds: Ucred,
+    data: &[u8],
+    rights: Vec<UnixRights>,
+) -> KernelResult<usize> {
     if data.len() > UNIX_DATAGRAM_SIZE {
         return Err(err(Errno::EMSGSIZE));
     }
     let mut state = target.state.lock();
     let Some(datagram) = state.datagram.as_mut() else {
+        drop(state);
         return Err(err(Errno::ECONNREFUSED));
     };
     if datagram.rx.len() >= UNIX_DATAGRAM_MAX {
+        drop(state);
         return Err(KernelError::WouldBlock);
     }
     datagram.rx.push_back(Envelope {
         source,
+        creds,
+        rights,
         data: data.to_vec(),
     });
     Ok(data.len())
@@ -533,20 +642,40 @@ impl UnixSocket {
         Ok(())
     }
 
-    /// Connect to a bound name.
+    /// Connect to a bound name using default credentials.
+    pub fn connect(&self, addr: &UnixAddr) -> KernelResult<()> {
+        self.connect_with_creds(addr, Ucred::default())
+    }
+
+    /// Connect to a bound name reporting `creds` to the accepting peer.
     ///
     /// Stream sockets need a live listener and succeed immediately, queueing
     /// the server endpoint for `accept`; a missing listener is
     /// `ECONNREFUSED` and a full backlog is `EAGAIN` (the syscall is
     /// synchronous in this phase). Datagram sockets only record the peer.
-    pub fn connect(&self, addr: &UnixAddr) -> KernelResult<()> {
+    pub fn connect_with_creds(&self, addr: &UnixAddr, creds: Ucred) -> KernelResult<()> {
         match self.kind() {
-            UnixSocketType::Stream => self.connect_stream(addr),
+            UnixSocketType::Stream => self.connect_stream(addr, creds),
             UnixSocketType::Datagram => self.connect_datagram(addr),
         }
     }
 
-    fn connect_stream(&self, addr: &UnixAddr) -> KernelResult<()> {
+    /// Store the credentials of the process that created/bound this socket.
+    pub fn set_owner_creds(&self, creds: Ucred) {
+        self.inner.state.lock().owner_creds = creds;
+    }
+
+    /// Store the credentials reported by `SO_PEERCRED` for this endpoint.
+    pub fn set_peer_creds(&self, creds: Ucred) {
+        self.inner.state.lock().peer_creds = creds;
+    }
+
+    /// Credentials of the known peer for `SO_PEERCRED` (zero when unknown).
+    pub fn peer_creds(&self) -> Ucred {
+        self.inner.state.lock().peer_creds
+    }
+
+    fn connect_stream(&self, addr: &UnixAddr, creds: Ucred) -> KernelResult<()> {
         let client_local = {
             let state = self.inner.state.lock();
             if state.stream.is_some() {
@@ -562,9 +691,11 @@ impl UnixSocket {
             return Err(err(Errno::EPROTOTYPE));
         }
         let channel = Arc::new(StreamChannel::new());
+        let server_creds;
         {
             let mut target_state = target.state.lock();
             let server_local = target_state.local.clone();
+            server_creds = target_state.owner_creds;
             let Some(listener) = target_state.listener.as_mut() else {
                 return Err(err(Errno::ECONNREFUSED));
             };
@@ -577,6 +708,7 @@ impl UnixSocket {
                 Arc::clone(&channel),
                 1,
             ));
+            server.state.lock().peer_creds = creds;
             listener.pending.push_back(server);
         }
         let mut state = self.inner.state.lock();
@@ -585,6 +717,7 @@ impl UnixSocket {
         }
         state.stream = Some(StreamEnd { channel, side: 0 });
         state.peer = Some(addr.clone());
+        state.peer_creds = server_creds;
         Ok(())
     }
 
@@ -593,6 +726,7 @@ impl UnixSocket {
         if target.kind != UnixSocketType::Datagram {
             return Err(err(Errno::EPROTOTYPE));
         }
+        let peer_creds = target.state.lock().owner_creds;
         let mut state = self.inner.state.lock();
         let Some(datagram) = state.datagram.as_mut() else {
             return Err(err(Errno::EINVAL));
@@ -600,6 +734,7 @@ impl UnixSocket {
         datagram.peer = Some(Arc::downgrade(&target));
         datagram.connected = true;
         state.peer = Some(addr.clone());
+        state.peer_creds = peer_creds;
         Ok(())
     }
 
@@ -625,10 +760,29 @@ impl UnixSocket {
 
     /// Send bytes on a connected stream or one datagram to the connected peer.
     pub fn send(&self, data: &[u8]) -> KernelResult<usize> {
+        self.send_with_creds_rights(data, Ucred::default(), Vec::new())
+    }
+
+    /// Send bytes/datagram carrying explicit sender credentials.
+    pub fn send_with_creds(&self, data: &[u8], creds: Ucred) -> KernelResult<usize> {
+        self.send_with_creds_rights(data, creds, Vec::new())
+    }
+
+    /// Send bytes/datagram carrying explicit credentials and right handles.
+    ///
+    /// On streams the rights are attached to the first byte of the chunk; an
+    /// empty stream write returns zero and drops the handles, matching the
+    /// absence of a first byte.
+    pub fn send_with_creds_rights(
+        &self,
+        data: &[u8],
+        creds: Ucred,
+        rights: Vec<UnixRights>,
+    ) -> KernelResult<usize> {
         match self.kind() {
             UnixSocketType::Stream => {
                 let (channel, side) = self.stream_end()?;
-                channel.send(side, data)
+                channel.send(side, data, rights, creds)
             }
             UnixSocketType::Datagram => {
                 let (target, connected) = {
@@ -648,13 +802,35 @@ impl UnixSocket {
                         Errno::ENOTCONN
                     }));
                 };
-                deliver(&target, self.local_addr(), data)
+                deliver(&target, self.local_addr(), creds, data, rights)
             }
         }
     }
 
     /// Send one datagram to an explicit bound name.
     pub fn send_to(&self, addr: &UnixAddr, data: &[u8]) -> KernelResult<usize> {
+        self.send_to_with_creds_rights(addr, data, Ucred::default(), Vec::new())
+    }
+
+    /// Send one datagram to an explicit bound name with sender credentials.
+    pub fn send_to_with_creds(
+        &self,
+        addr: &UnixAddr,
+        data: &[u8],
+        creds: Ucred,
+    ) -> KernelResult<usize> {
+        self.send_to_with_creds_rights(addr, data, creds, Vec::new())
+    }
+
+    /// Send one datagram to an explicit bound name with credentials and
+    /// ancillary handles.
+    pub fn send_to_with_creds_rights(
+        &self,
+        addr: &UnixAddr,
+        data: &[u8],
+        creds: Ucred,
+        rights: Vec<UnixRights>,
+    ) -> KernelResult<usize> {
         if self.kind() != UnixSocketType::Datagram {
             return Err(err(Errno::EOPNOTSUPP));
         }
@@ -662,14 +838,15 @@ impl UnixSocket {
         if target.kind != UnixSocketType::Datagram {
             return Err(err(Errno::EPROTOTYPE));
         }
-        deliver(&target, self.local_addr(), data)
+        deliver(&target, self.local_addr(), creds, data, rights)
     }
 
     /// Receive bytes (stream) or one datagram (datagram).
     ///
     /// `Ok(None)` means the stream queue is empty with a live peer, or the
     /// datagram queue is empty; the descriptor layer maps it to `EAGAIN` or a
-    /// blocking wait.
+    /// blocking wait. Any attached rights are dropped because `read`/`recv`
+    /// have no control buffer to deliver them through.
     pub fn recv(&self, buf: &mut [u8]) -> KernelResult<Option<usize>> {
         match self.kind() {
             UnixSocketType::Stream => {
@@ -677,14 +854,62 @@ impl UnixSocket {
                 channel.recv(side, buf)
             }
             UnixSocketType::Datagram => {
-                let mut state = self.inner.state.lock();
-                let Some(datagram) = state.datagram.as_mut() else {
-                    return Err(err(Errno::EINVAL));
-                };
-                let Some(envelope) = datagram.rx.pop_front() else {
-                    return Ok(None);
+                let envelope = {
+                    let mut state = self.inner.state.lock();
+                    let Some(datagram) = state.datagram.as_mut() else {
+                        return Err(err(Errno::EINVAL));
+                    };
+                    let Some(envelope) = datagram.rx.pop_front() else {
+                        return Ok(None);
+                    };
+                    envelope
                 };
                 Ok(Some(copy_datagram(buf, &envelope.data)))
+            }
+        }
+    }
+
+    /// Receive one message with source, credentials, rights and truncation
+    /// metadata.
+    ///
+    /// Stream reads report no source and return the sender credentials and
+    /// rights attached to the first byte; subsequent segments with rights stop
+    /// the read so their metadata is not lost.
+    pub fn recv_with_metadata(&self, buf: &mut [u8]) -> KernelResult<Option<UnixReceived>> {
+        match self.kind() {
+            UnixSocketType::Stream => {
+                let (channel, side) = self.stream_end()?;
+                let Some((len, rights, creds)) = channel.recv_with_rights(side, buf)? else {
+                    return Ok(None);
+                };
+                Ok(Some(UnixReceived {
+                    source: None,
+                    creds,
+                    rights,
+                    len,
+                    truncated: false,
+                }))
+            }
+            UnixSocketType::Datagram => {
+                let envelope = {
+                    let mut state = self.inner.state.lock();
+                    let Some(datagram) = state.datagram.as_mut() else {
+                        return Err(err(Errno::EINVAL));
+                    };
+                    let Some(envelope) = datagram.rx.pop_front() else {
+                        return Ok(None);
+                    };
+                    envelope
+                };
+                let original = envelope.data.len();
+                let len = copy_datagram(buf, &envelope.data);
+                Ok(Some(UnixReceived {
+                    source: envelope.source,
+                    creds: envelope.creds,
+                    rights: envelope.rights,
+                    len,
+                    truncated: original > len,
+                }))
             }
         }
     }
@@ -694,20 +919,21 @@ impl UnixSocket {
     /// Stream sockets do not expose a source (Linux leaves stream `msg_name`
     /// unnamed); datagram sockets report the sender's bound name, if any.
     pub fn recv_from(&self, buf: &mut [u8]) -> KernelResult<Option<(Option<UnixAddr>, usize)>> {
-        match self.kind() {
-            UnixSocketType::Stream => Ok(self.recv(buf)?.map(|read| (None, read))),
-            UnixSocketType::Datagram => {
-                let mut state = self.inner.state.lock();
-                let Some(datagram) = state.datagram.as_mut() else {
-                    return Err(err(Errno::EINVAL));
-                };
-                let Some(envelope) = datagram.rx.pop_front() else {
-                    return Ok(None);
-                };
-                let read = copy_datagram(buf, &envelope.data);
-                Ok(Some((envelope.source, read)))
-            }
-        }
+        Ok(self
+            .recv_from_with_creds(buf)?
+            .map(|(source, _, read)| (source, read)))
+    }
+
+    /// Receive one datagram or stream read with its source and sender
+    /// credentials. Stream reads report the credentials attached to the first
+    /// byte of the returned chunk.
+    pub fn recv_from_with_creds(
+        &self,
+        buf: &mut [u8],
+    ) -> KernelResult<Option<(Option<UnixAddr>, Ucred, usize)>> {
+        Ok(self
+            .recv_with_metadata(buf)?
+            .map(|received| (received.source, received.creds, received.len)))
     }
 
     /// `shutdown(2)` for a stream; datagrams accept the call as a no-op.
@@ -728,9 +954,16 @@ impl UnixSocket {
     /// Read readiness, including EOF after a peer close.
     pub fn readable(&self) -> bool {
         match self.kind() {
-            UnixSocketType::Stream => self
-                .stream_end()
-                .is_ok_and(|(channel, side)| channel.readable(side)),
+            UnixSocketType::Stream => match self.stream_end() {
+                Ok((channel, side)) => channel.readable(side),
+                Err(_) => self
+                    .inner
+                    .state
+                    .lock()
+                    .listener
+                    .as_ref()
+                    .is_some_and(|listener| !listener.pending.is_empty()),
+            },
             UnixSocketType::Datagram => self
                 .inner
                 .state
@@ -1047,5 +1280,33 @@ mod tests {
         let (left, right) = UnixSocket::pair(UnixSocketType::Datagram);
         assert_eq!(left.kind(), UnixSocketType::Datagram);
         assert_eq!(right.kind(), UnixSocketType::Datagram);
+    }
+    #[test]
+    fn stream_carries_sender_credentials_of_the_first_byte() {
+        let (left, right) = UnixSocket::pair(UnixSocketType::Stream);
+        let first = Ucred {
+            pid: 101,
+            uid: 1000,
+            gid: 1000,
+        };
+        let second = Ucred {
+            pid: 202,
+            uid: 0,
+            gid: 5,
+        };
+        left.send_with_creds(b"a", first).unwrap();
+        left.send_with_creds(b"bc", second).unwrap();
+
+        let mut byte = [0u8; 1];
+        let received = right.recv_with_metadata(&mut byte).unwrap().unwrap();
+        assert_eq!(received.len, 1);
+        assert_eq!(byte[0], b'a');
+        assert_eq!(received.creds, first);
+
+        let mut rest = [0u8; 4];
+        let received = right.recv_with_metadata(&mut rest).unwrap().unwrap();
+        assert_eq!(received.len, 2);
+        assert_eq!(&rest[..2], b"bc");
+        assert_eq!(received.creds, second);
     }
 }
