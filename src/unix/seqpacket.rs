@@ -153,6 +153,24 @@ impl SeqpacketChannel {
         }))
     }
 
+    /// Copy the front message destined to `side` without consuming it.
+    pub(super) fn peek(&self, side: usize, buf: &mut [u8]) -> KernelResult<Option<usize>> {
+        let state = self.state.lock();
+        if state.read_shutdown[side] {
+            return Ok(Some(0));
+        }
+        if let Some(message) = state.queues[side].front() {
+            let len = buf.len().min(message.data.len());
+            buf[..len].copy_from_slice(&message.data[..len]);
+            return Ok(Some(len));
+        }
+        let other = 1 - side;
+        if state.closed[other] || state.write_shutdown[other] {
+            return Ok(Some(0));
+        }
+        Ok(None)
+    }
+
     /// Consume one message destined to `side`, dropping its rights.
     pub(super) fn recv(&self, side: usize, buf: &mut [u8]) -> KernelResult<Option<usize>> {
         let result = self.recv_metadata(side, buf)?;

@@ -10,5 +10,6 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
 3. Checksum UDP de salida y reensamblado de fragmentos IPv4.
 4. Aplicación de DHCP al arranque, temporizadores de descubrimiento/renovación
    y DNS; el códec y la máquina de estados ya viven aquí.
-5. IPv6 fuera de v1 y netlink con `KOBJECT_UEVENT`/`ROUTE`.
+5. IPv6 fuera de v1 y netlink con `KOBJECT_UEVENT`/`ROUTE` (loopback y
+   hotplug ya en kernel-net; falta conectar el provider y las rutas reales).
 6. Fuzzing de los parsers ARP/IPv4/TCP/DHCP y del demultiplexado de la pila.

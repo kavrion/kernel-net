@@ -1,15 +1,12 @@
 //! Host tests for the netlink wire helpers, socket queue and multicast.
 
 use alloc::vec;
-use std::sync::Mutex;
 
 use kernel_abi::Errno;
 use kernel_abi::structs::Ucred;
 
+use super::TEST_LOCK as REGISTRY_TEST_LOCK;
 use super::*;
-
-/// Serializes the tests that touch the global subscriber registry.
-static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn message_roundtrip() {
@@ -131,6 +128,7 @@ fn protocol_and_socket_type_values() {
 
 #[test]
 fn bind_stores_pid_and_groups() {
+    let _guard = REGISTRY_TEST_LOCK.lock().unwrap();
     let socket = NetlinkSocket::new(NetlinkProtocol::Route, NetlinkSocketType::Raw);
     assert_eq!(socket.local_addr(), None);
     socket.bind(42, 0x5).unwrap();
@@ -147,6 +145,7 @@ fn bind_stores_pid_and_groups() {
 
 #[test]
 fn bind_zero_assigns_unique_nonzero_port_ids() {
+    let _guard = REGISTRY_TEST_LOCK.lock().unwrap();
     let first = NetlinkSocket::new(NetlinkProtocol::Route, NetlinkSocketType::Raw);
     let second = NetlinkSocket::new(NetlinkProtocol::Route, NetlinkSocketType::Raw);
     first.bind(0, 0).unwrap();
@@ -160,6 +159,7 @@ fn bind_zero_assigns_unique_nonzero_port_ids() {
 
 #[test]
 fn kobject_bind_accepts_kernel_udev_and_combination_groups() {
+    let _guard = REGISTRY_TEST_LOCK.lock().unwrap();
     let socket = NetlinkSocket::new(NetlinkProtocol::KobjectUevent, NetlinkSocketType::Raw);
     assert_eq!(
         socket.bind(0, 0x4).err().unwrap(),

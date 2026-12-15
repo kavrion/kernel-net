@@ -63,4 +63,9 @@ Detalle canónico: [`tecnica/01-arquitectura-formatos.md`](tecnica/01-arquitectu
   `KOBJECT_UEVENT_UDEV_GROUP` y `KOBJECT_UEVENT_GROUPS`. `NetlinkSocket`
   expone `bind`, `local_addr`, `send_message`, `push_event`,
   `recv_message`/`recv`, `peek_len`, `set_membership`, `groups_mask`,
-  `readable`, `writable`, `overflow_count` y `queued_messages`.
+  `readable`, `writable`, `overflow_count` y `queued_messages`. Para
+  `NETLINK_ROUTE`: `IfInfoMsg`, `IfAddrMsg`, `RouteLink`, `RouteAddr`,
+  `RouteIp`, `RouteSnapshot`, `RouteProvider`, `set_route_provider`,
+  `clear_route_provider`, `route_snapshot`, `broadcast_route_link`,
+  `broadcast_route_addr` y constantes `RTM_*`, `IFLA_*`, `IFA_*`, `IFF_*`,
+  `IF_OPER_*`, `RT_SCOPE_*`, `RTNLGRP_*`, `AF_*`, `ARPHRD_*`.

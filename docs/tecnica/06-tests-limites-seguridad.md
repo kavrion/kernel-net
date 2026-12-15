@@ -19,13 +19,13 @@ Parte de la [documentación técnica](../tecnica.md) de kernel-net.
 | `socket` | 3 | alta/baja de descriptores, `EMFILE`, `EBADF` |
 | `netdev` | 1 | flags y valores Linux |
 | `loopback` | 5 | MTU, roundtrip, cola, down, límite |
-| `netlink` | 28 | longitudes/alineación/atributos, `sockaddr_nl`, bind 1/2/3 y duplicados, snapshot, unicast, multicast, colas llenas, cierre, metadatos, credenciales de origen, membresía y `peek_len` |
+| `netlink` | 43 | longitudes/alineación/atributos, `sockaddr_nl`, bind 1/2/3 y duplicados, snapshot, unicast, multicast, colas llenas, cierre, metadatos, credenciales de origen, membresía y `peek_len`; rtnetlink: constantes/layout, loopback por defecto, GETLINK/GETADDR/GETROUTE, NEW/SETLINK, NEW/DELADDR, provider mutable/solo lectura, overlay loopback, atributos estándar, validación y hotplug multicast |
 | `tests/stack.rs` | 16 | ARP, ICMP, UDP, puertos, colas y acceso a la pila |
 | `tests/stack_ipv4.rs` | 7 | IPv4, checksum, broadcast/gateway y descarte |
 | `tests/tcp_stack.rs` | 11 | handshake, datos, MSS, FIN/RST, checksum y límites |
 | `tests/tcp_server.rs` | 12 | listen/accept, SYN_RECEIVED, datos, FIN/RST, backlog y handles |
 | `tests/dhcp.rs` | 11 | DISCOVER/OFFER/REQUEST/ACK/NAK, opciones, cotas y estados |
-| **Total** | **160** | 103 unitarios + 57 de integración |
+| **Total** | **175** | 118 unitarios + 57 de integración |
 
 Los unitarios viven en `#[cfg(test)] mod tests` dentro de cada módulo. La
 integración de la pila usa `tests/support/mod.rs` como `NetDevice` fake y no
@@ -47,11 +47,14 @@ helpers propios.
   rebinding, relay, servidor ni timers.
 - Sin IPv6, NAT, netfilter, DNS aplicado ni TLS (parte de userland o fuera de
   v1).
-- netlink no tiene productor hotplug (el inventario se reproduce al bind del
-  grupo 1), `ROUTE` no implementa atributos ni input del kernel, la cola
-  descarta el mensaje nuevo al llenarse y no hay `NETLINK_PKTINFO` ni filtros
-  BPF reales (el kernel valida y acepta `SO_ATTACH_FILTER` como no-op y el
-  filtrado se hace en userspace). `SOL_NETLINK` cubre
+- netlink reproduce el inventario de dispositivos al bind del grupo 1 de
+  `KOBJECT_UEVENT` desde `kernel`; `NETLINK_ROUTE` sirve un inventario
+  loopback/provider (`lo`, `127.0.0.1/8`, `::1/128`), peticiones
+  GET/NEW/SET/DEL y broadcast hotplug por API, pero no modela rutas
+  (`RTM_GETROUTE` vacío) ni `NETLINK_PKTINFO`; la cola descarta el mensaje
+  nuevo al llenarse y no hay filtros BPF reales (el kernel valida y acepta
+  `SO_ATTACH_FILTER` como no-op y el filtrado se hace en userspace).
+  `SOL_NETLINK` cubre
   `NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/`LIST_MEMBERSHIPS`.
   `KOBJECT_UEVENT` está limitado a los grupos 1, 2 y 3; Linux expone más bits
   de grupo pero udev/systemd solo usan esos.

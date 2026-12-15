@@ -59,10 +59,15 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
   `set_membership`/`groups_mask` implementan
   `NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/`LIST_MEMBERSHIPS` (la membresía
   pre-bind se conserva en autobind y el bind explícito la sustituye).
-  `KOBJECT_UEVENT` entrega payloads crudos. `ROUTE` usa el
-  mismo motor sin kernel input ni atributos; no hay productor hotplug ni
+  `KOBJECT_UEVENT` entrega payloads crudos. `ROUTE` usa el mismo motor y añade
+  inventario/provider (`RouteSnapshot`, `RouteProvider`, `set_route_provider`,
+  `clear_route_provider`, `route_snapshot`), loopback por defecto, despacho de
+  `RTM_GETLINK`/`GETADDR`/`GETROUTE`/`NEWLINK`/`SETLINK`/`NEWADDR`/`DELADDR`
+  con validación `nlmsghdr`, ACK/errores y hotplug multicast
+  (`broadcast_route_link`, `broadcast_route_addr`) a `RTNLGRP_LINK`,
+  `RTNLGRP_IPV4_IFADDR` y `RTNLGRP_IPV6_IFADDR`; no modela rutas ni
   `NETLINK_PKTINFO`.
-- 160 tests de host: 103 unitarios por módulo (28 en `netlink/tests.rs`, 9 en
-  `unix/seqpacket.rs` y 2 en `unix/addr_tests.rs`) y 57 de integración en
-  `tests/` (`stack.rs`,
+- 175 tests de host: 118 unitarios por módulo (28 en `netlink/tests.rs`, 15 en
+  `netlink/route/`, 9 en `unix/seqpacket.rs` y 2 en `unix/addr_tests.rs`) y
+  57 de integración en `tests/` (`stack.rs`,
   `stack_ipv4.rs`, `tcp_stack.rs`, `tcp_server.rs`, `dhcp.rs`).

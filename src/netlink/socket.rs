@@ -218,6 +218,33 @@ fn port_id_taken(registry: &[Entry], protocol: NetlinkProtocol, pid: u32, own_id
     })
 }
 
+fn broadcast_group_message(protocol: NetlinkProtocol, group_bit: u32, message: &[u8]) -> usize {
+    if message.is_empty() || group_bit == 0 {
+        return 0;
+    }
+    let subscribers = snapshot_registry(Some(protocol));
+    let mut delivered = 0;
+    for (_, _, shared) in subscribers {
+        let mut state = shared.state.lock();
+        let subscribed = state
+            .local
+            .is_some_and(|(_, groups)| groups & group_bit != 0);
+        if !subscribed {
+            continue;
+        }
+        let datagram = Datagram {
+            payload: message.to_vec(),
+            source_pid: 0,
+            source_groups: group_bit,
+            creds: Ucred::default(),
+        };
+        if state.queue.push(datagram) {
+            delivered += 1;
+        }
+    }
+    delivered
+}
+
 /// Deliver `message` to every socket bound to the uevent kernel group.
 ///
 /// Only group 1 (`KOBJECT_UEVENT_KERNEL_GROUP`) receives kernel uevents, as in
@@ -225,27 +252,25 @@ fn port_id_taken(registry: &[Entry], protocol: NetlinkProtocol, pid: u32, own_id
 /// of sockets that accepted the datagram. Sockets whose queue is full are
 /// counted in their own overflow counter and do not stop delivery to the rest.
 pub fn broadcast_uevent(message: &[u8]) -> usize {
-    if message.is_empty() {
+    broadcast_group_message(
+        NetlinkProtocol::KobjectUevent,
+        KOBJECT_UEVENT_KERNEL_GROUP,
+        message,
+    )
+}
+
+/// Deliver a kernel route notification to sockets subscribed to `group`.
+///
+/// `group` is the Linux 1-based rtnetlink multicast group number
+/// (`RTNLGRP_LINK`, `RTNLGRP_IPV4_IFADDR`, ...); it is mapped to the socket
+/// membership bit mask. Kernel route messages report source pid 0 and zero
+/// credentials. Returns the number of sockets that accepted the datagram.
+pub(crate) fn broadcast_route_message(group: u32, message: &[u8]) -> usize {
+    if !(1..=32).contains(&group) {
         return 0;
     }
-    let subscribers = snapshot_registry(Some(NetlinkProtocol::KobjectUevent));
-    let mut delivered = 0;
-    for (_, _, shared) in subscribers {
-        let datagram = Datagram {
-            payload: message.to_vec(),
-            source_pid: 0,
-            source_groups: KOBJECT_UEVENT_KERNEL_GROUP,
-            creds: Ucred::default(),
-        };
-        let mut state = shared.state.lock();
-        let subscribed = state
-            .local
-            .is_some_and(|(_, groups)| groups & KOBJECT_UEVENT_KERNEL_GROUP != 0);
-        if subscribed && state.queue.push(datagram) {
-            delivered += 1;
-        }
-    }
-    delivered
+    let group_bit = 1u32 << (group - 1);
+    broadcast_group_message(NetlinkProtocol::Route, group_bit, message)
 }
 
 /// `AF_NETLINK` socket state.
@@ -396,9 +421,11 @@ impl NetlinkSocket {
 
     /// Send user data to a port id and/or multicast group mask.
     ///
-    /// Destination `(0, 0)` is the kernel socket and is accepted as a
-    /// non-blocking discard: this kernel has no uevent input parser yet.
-    /// Unicast to an unknown or closed port id is `ECONNREFUSED`; a full
+    /// Destination `(0, 0)` is the kernel socket. `NETLINK_ROUTE` requests are
+    /// validated and dispatched, and replies are queued back on this socket;
+    /// `NETLINK_KOBJECT_UEVENT` has no input parser yet and accepts the send as
+    /// a non-blocking discard. Unicast to an unknown or closed port id is
+    /// `ECONNREFUSED`; a full
     /// destination queue is `EAGAIN`/`WouldBlock`. Multicast delivers to every
     /// socket of the same protocol subscribed to a matching group, excludes
     /// the sender, drops messages for full queues and still reports success.
@@ -421,6 +448,9 @@ impl NetlinkSocket {
         }
         let sender_pid = self.ensure_bound()?;
         if pid == 0 && groups == 0 {
+            if self.shared.protocol == NetlinkProtocol::Route {
+                return super::route::handle_request(self, payload);
+            }
             return Ok(payload.len());
         }
         if groups != 0 {
@@ -462,6 +492,17 @@ impl NetlinkSocket {
             }
         }
         Ok(payload.len())
+    }
+
+    /// Queue a kernel unicast reply for this socket (source pid/group zero).
+    pub(crate) fn queue_kernel_reply(&self, payload: Vec<u8>) -> bool {
+        let datagram = Datagram {
+            payload,
+            source_pid: 0,
+            source_groups: 0,
+            creds: Ucred::default(),
+        };
+        self.shared.state.lock().queue.push(datagram)
     }
 
     /// Queue one raw kernel uevent payload for this socket.

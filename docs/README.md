@@ -105,9 +105,9 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | `netdev` | [`netdev.rs`](../src/netdev.rs) | Contrato de interfaz de red y flags `IFF_*` | `NetDevice`, `NetdevFlags` | 1 |
 | `loopback` | [`loopback.rs`](../src/loopback.rs) | Interfaz `lo` en memoria con cola acotada | `LoopbackDevice` | 5 |
 | `unix` | [`unix.rs`](../src/unix.rs), [`unix/seqpacket.rs`](../src/unix/seqpacket.rs), [`unix/addr_tests.rs`](../src/unix/addr_tests.rs) | Sockets locales stream/datagram/seqpacket, pathname/abstract (con o sin NUL final), colas acotadas, límites de mensaje seqpacket y credenciales/derechos por segmento o mensaje | `UnixAddr`, `UnixSocket`, `UnixSocketType`, `UnixReceived`, `send_with_creds`, `recv_from_with_creds` | 31 |
-| `netlink` | [`netlink.rs`](../src/netlink.rs), [`netlink/socket.rs`](../src/netlink/socket.rs), [`netlink/tests.rs`](../src/netlink/tests.rs) | Cabeceras/atributos y `sockaddr_nl`; socket con cola acotada, registro `Weak` por protocolo/pid, grupos 1/2/3, envío unicast/multicast, membresía `SOL_NETLINK` y `broadcast_uevent` solo al grupo 1 | `NetlinkSocket`, `NetlinkReceived`, `NlMsgHeader`, `NlMsgFlags`, `NlAttrHeader`, `broadcast_uevent`, `KOBJECT_UEVENT_*`, `set_membership`, `groups_mask` | 28 |
+| `netlink` | [`netlink.rs`](../src/netlink.rs), [`netlink/socket.rs`](../src/netlink/socket.rs), [`netlink/route/`](../src/netlink/route/), [`netlink/tests.rs`](../src/netlink/tests.rs) | Cabeceras/atributos y `sockaddr_nl`; socket con cola acotada, registro `Weak` por protocolo/pid, grupos, envío unicast/multicast, membresía `SOL_NETLINK`, `broadcast_uevent` al grupo 1 y `NETLINK_ROUTE`: inventario/provider, loopback, GETLINK/GETADDR/GETROUTE, NEW/SETLINK, NEW/DELADDR, ACK/errores y hotplug multicast | `NetlinkSocket`, `NetlinkReceived`, `NlMsgHeader`, `NlMsgFlags`, `NlAttrHeader`, `broadcast_uevent`, `KOBJECT_UEVENT_*`, `set_membership`, `groups_mask`, `RouteSnapshot`, `RouteProvider`, `RouteLink`, `RouteAddr`, `set_route_provider`, `clear_route_provider`, `broadcast_route_link`, `broadcast_route_addr`, `IfInfoMsg`, `IfAddrMsg` | 43 |
 
-Total actual: **160 tests de host** (103 unitarios y 57 de integración en
+Total actual: **175 tests de host** (118 unitarios y 57 de integración en
 `tests/`).
 
 ## Contratos con el kernel y reglas de dependencia
@@ -138,10 +138,11 @@ Contratos que no deben romperse:
   cortar y devuelven `InvalidArgument`, `Corrupted` o `NotSupported` según el
   caso.
 - Los campos de red van en big-endian; netlink es little-endian.
-- El único estado global de este crate es el registro de sockets netlink
-  (`Weak` con poda en `Drop` y en cada operación); `NetStack`, `SocketTable` y
-  el resto de tablas las posee el llamador. `kernel` publica la pila global
-  protegida por `SpinLock`.
+- Los únicos estados globales de este crate son el registro de sockets netlink
+  (`Weak` con poda en `Drop` y en cada operación) y el inventario rtnetlink con
+  su provider opcional (protegido por `SpinLock`; `clear_route_provider` lo
+  reinicia); `NetStack`, `SocketTable` y el resto de tablas las posee el
+  llamador. `kernel` publica la pila global protegida por `SpinLock`.
 - Los ticks de `ArpCache` son abstractos; `NetStack` los incrementa en cada
   `poll`. La pila no genera tráfico ARP por sí sola: solo al resolver un
   siguiente salto.
@@ -239,9 +240,10 @@ Límites actuales:
   envío usuario-usuario unicast/multicast, payloads crudos y metadatos de
   origen/credenciales en `recv_message`, `set_membership`/`groups_mask` para
   `NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/`LIST_MEMBERSHIPS`) y `ROUTE`
-  comparte bind/cola/entrega;
-  no hay hotplug real, atributos de ruta, `NETLINK_PKTINFO` ni input del
-  kernel para `ROUTE`.
+  comparte bind/cola/entrega y añade inventario/provider, loopback por defecto,
+  peticiones GET/NEW/SET/DEL con ACK/errores y broadcast hotplug por API; no
+  modela rutas (`GETROUTE` vacío), ni `NETLINK_PKTINFO`, ni hay aún provider
+  conectado en `kernel`.
 - `AF_UNIX` transporta derechos `SCM_RIGHTS` como handles opacos en el mensaje
   (el kernel los duplica/instala y libera al descartar o truncar); los streams
   adjuntan derechos al primer byte y guardan credenciales de peer solo si el
@@ -258,8 +260,9 @@ Deuda y próximos pasos coherentes con F3.3:
 3. Checksum UDP de salida y reensamblado de fragmentos IPv4.
 4. Aplicación de DHCP/DNS al arranque, temporizadores de descubrimiento y
    renovación, e interfaz múltiple con rutas.
-5. netlink: productor hotplug real, atributos de `ROUTE`, `NETLINK_PKTINFO`,
-   uevent escribible de otros subsistemas y fuzzing de los payloads.
+5. netlink: conectar el provider y el hotplug de `ROUTE` en `kernel`,
+   modelar rutas reales, `NETLINK_PKTINFO`, uevent escribible de otros
+   subsistemas y fuzzing de los payloads.
 6. Fuzzing de los parsers ARP/IPv4/TCP/DHCP y del demultiplexado de la pila.
 
 Para `xpm`/`xpkg`, la descarga por HTTP/TLS y la verificación de firmas siguen

@@ -190,6 +190,17 @@ fn unregister(addr: &UnixAddr) {
     }
 }
 
+/// Drop the pathname registry entry for a filesystem path that was unlinked.
+///
+/// Linux keeps a live socket bound to an unlinked pathname unreachable by name
+/// while the inode is gone; removing the registry entry here lets a later
+/// `bind(2)` recreate the node and register a fresh socket immediately, even
+/// if the old socket has not been closed yet.
+pub fn remove_registered_path(path: &str) {
+    let mut registry = REGISTRY.lock();
+    registry.remove(&UnixAddr::Path(String::from(path)));
+}
+
 struct Inner {
     kind: UnixSocketType,
     state: SpinLock<State>,
@@ -440,6 +451,30 @@ impl StreamChannel {
             }
         }
         Ok(Some((copied, rights, creds.unwrap_or_default())))
+    }
+
+    /// Copy up to `buf.len()` queued bytes without consuming them.
+    fn peek(&self, side: usize, buf: &mut [u8]) -> KernelResult<Option<usize>> {
+        let state = self.state.lock();
+        if state.read_shutdown[side] {
+            return Ok(Some(0));
+        }
+        if state.queued[side] == 0 {
+            if state.closed[1 - side] || state.write_shutdown[1 - side] {
+                return Ok(Some(0));
+            }
+            return Ok(None);
+        }
+        let mut copied = 0;
+        for segment in state.queues[side].iter() {
+            if copied >= buf.len() {
+                break;
+            }
+            let take = (buf.len() - copied).min(segment.data.len());
+            buf[copied..copied + take].copy_from_slice(&segment.data[..take]);
+            copied += take;
+        }
+        Ok(Some(copied))
     }
 
     /// Pop up to `buf.len()` bytes destined to `side`, dropping any rights.
@@ -1082,6 +1117,30 @@ impl UnixSocket {
                 Ok(())
             }
             UnixSocketType::Datagram => Ok(()),
+        }
+    }
+
+    /// Copy queued data without consuming it (`MSG_PEEK`).
+    pub fn peek(&self, buf: &mut [u8]) -> KernelResult<Option<usize>> {
+        match self.kind() {
+            UnixSocketType::Stream => {
+                let (channel, side) = self.stream_end()?;
+                channel.peek(side, buf)
+            }
+            UnixSocketType::Seqpacket => {
+                let (channel, side) = self.seqpacket_end()?;
+                channel.peek(side, buf)
+            }
+            UnixSocketType::Datagram => {
+                let state = self.inner.state.lock();
+                let Some(datagram) = state.datagram.as_ref() else {
+                    return Err(err(Errno::EINVAL));
+                };
+                let Some(envelope) = datagram.rx.front() else {
+                    return Ok(None);
+                };
+                Ok(Some(copy_datagram(buf, &envelope.data)))
+            }
         }
     }
 

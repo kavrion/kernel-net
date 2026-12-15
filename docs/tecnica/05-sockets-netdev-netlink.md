@@ -145,5 +145,68 @@ Los uevent del kernel usan `source_pid = 0`, `source_groups = 1` y
 `truncated`; `recv` conserva la firma que solo devuelve bytes copiados.
 `kernel` traduce el estado a `recvfrom`/`recvmsg`: `sockaddr_nl` de origen con
 pid y máscara de grupo, y `SCM_CREDENTIALS` mediante `recvmsg` cuando el socket
-tiene `SO_PASSCRED`. `NETLINK_ROUTE` sigue sin atributos ni kernel input; su
-tráfico usuario-usuario usa el mismo motor.
+tiene `SO_PASSCRED`. El tráfico usuario-usuario de `NETLINK_ROUTE` usa el mismo
+motor.
+
+### 10.3 `NETLINK_ROUTE`: inventario, peticiones y atributos
+
+`send_message(0, 0, ...)` sobre un socket `NETLINK_ROUTE` despacha el datagrama
+al kernel en vez de descartarlo. Se valida cada `nlmsghdr` (`len >= 16`,
+`len <= restante` y `NLMSG_ALIGN(len) <= restante`) y se admiten varios
+mensajes concatenados por datagrama; un marco inválido devuelve `EINVAL` en
+`sendto`, mientras que un error de payload genera `NLMSG_ERROR` con el `seq` y
+`pid` de la petición. Las respuestas se encolan en el mismo socket con origen
+`pid = 0`, grupo 0 y credenciales cero.
+
+Peticiones soportadas:
+
+- `RTM_GETLINK` con `NLM_F_DUMP`: un `RTM_NEWLINK` con `NLM_F_MULTI` por enlace
+  y `NLMSG_DONE` final. Sin dump acepta `ifinfomsg` por `ifi_index` o
+  `IFLA_IFNAME`; si el índice no existe responde `NLMSG_ERROR(-ENODEV)`.
+- `RTM_GETADDR` con `NLM_F_DUMP`: un `RTM_NEWADDR` por dirección y
+  `NLMSG_DONE`. Sin dump acepta `ifaddrmsg` y filtra por índice/familia/prefix
+  y, opcionalmente, `IFA_LOCAL`/`IFA_ADDRESS`.
+- `RTM_GETROUTE` con `NLM_F_DUMP` devuelve `NLMSG_DONE` vacío; sin dump,
+  `EOPNOTSUPP`.
+- `RTM_NEWLINK`/`RTM_SETLINK` aceptan cambios de `IFF_UP`/`IFF_RUNNING`
+  (máscara `LOOPBACK_CHANGE_MASK`) sobre `lo`, actualizan el inventario y hacen
+  ACK si `NLM_F_ACK`; un índice desconocido es `-ENODEV` y otros bits de cambio
+  `-EOPNOTSUPP`.
+- `RTM_NEWADDR`/`RTM_DELADDR` parsean `ifaddrmsg` más `IFA_LOCAL`/`IFA_ADDRESS`,
+  `IFA_LABEL`, `IFA_BROADCAST` y actualizan el inventario por defecto; con un
+  provider de solo lectura devuelven `-EOPNOTSUPP`.
+
+Cada petición con `NLM_F_ACK` recibe `NLMSG_ERROR(error = 0)` con el `nlmsghdr`
+original ecoado. Los atributos de enlace son `ifi_type`, `ifi_flags`,
+`ifi_change`, `IFLA_IFNAME`, `IFLA_MTU`, `IFLA_ADDRESS`, `IFLA_OPERSTATE`,
+`IFLA_TXQLEN`, `IFLA_IFALIAS` y `IFLA_LINKINFO` anidado con `IFLA_INFO_KIND`.
+Los de dirección son `IFA_ADDRESS`, `IFA_LOCAL` (mismos bytes), `IFA_LABEL`,
+`IFA_BROADCAST` solo IPv4 si existe y `IFA_CACHEINFO` de 16 bytes a cero. Las
+constantes `IFLA_*`, `IFA_*`, `IFF_*`, `IF_OPER_*`, `RT_SCOPE_*`, `RTNLGRP_*`,
+`ARPHRD_*`, `AF_*` y `RTM_*` se exportan desde `netlink`.
+
+### 10.4 Inventario, provider y hotplug
+
+El inventario vive tras un `SpinLock` global. Sin provider instalado, el estado
+por defecto es `lo` (`ifindex = 1`, tipo `ARPHRD_LOOPBACK`, flags
+`IFF_UP|IFF_LOOPBACK|IFF_RUNNING`, MTU 65536, `txqlen = 1000`, kind `lo`) con
+`127.0.0.1/8` (scope host, broadcast `127.255.255.255`) y `::1/128` (scope
+host). `clear_route_provider` retira el provider y reinicia ese inventario.
+
+El `kernel` instala su inventario con `set_route_provider(Arc<dyn RouteProvider>)`.
+`RouteProvider` exige `snapshot() -> RouteSnapshot { links, addrs }` y ofrece
+`set_link_flags`, `add_addr` y `del_addr` con implementación por defecto
+`EOPNOTSUPP` para providers de solo lectura. Un provider de solo lectura que
+devuelva `EOPNOTSUPP` al cambiar flags de `lo` recibe un ACK igualmente: el
+cambio se guarda como overlay de flags de loopback aplicado a los snapshots
+siguientes. `route_snapshot()` devuelve el snapshot activo. Para hotplug, el
+`kernel` llama a
+`broadcast_route_link(&RouteLink, added)` y
+`broadcast_route_addr(&RouteAddr, added)`: el primero emite
+`RTM_NEWLINK`/`RTM_DELLINK` al grupo `RTNLGRP_LINK = 1`; el segundo emite
+`RTM_NEWADDR`/`RTM_DELADDR` a `RTNLGRP_IPV4_IFADDR = 5` o
+`RTNLGRP_IPV6_IFADDR = 9` según la familia. La suscripción se toma de la
+máscara del socket (`bind`/`set_membership`, bit `1 << (grupo - 1)`), el origen
+es `pid = 0`, `source_groups = bit del grupo` y credenciales cero; `broadcast_*`
+devuelve cuántos sockets aceptaron el datagrama. Los uevent (`KOBJECT_UEVENT`)
+mantienen su semántica de grupo 1.
