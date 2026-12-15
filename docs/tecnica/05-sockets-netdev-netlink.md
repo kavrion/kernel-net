@@ -40,22 +40,101 @@ Integración real:
 - `kernel/src/net/tcp_socket.rs` añade `UdpSocket`, `TcpSocket` y `NetSocket`:
   puerto efímero automático, peer conectado, `connect` TCP acotado y liberación
   del puerto en `Drop`.
-- Las syscalls 41-53 (`socket`, `bind`, `connect`, `sendto`, `recvfrom`,
-  `shutdown`, `getsockname`, `getpeername`) usan `FdObject::Socket`; `listen`,
-  `accept`/`accept4` están cableados; `sendmsg`, `recvmsg` y `socketpair`
-  devuelven `EOPNOTSUPP`. Este crate ofrece `tcp_listen`/`tcp_accept` y `kernel`
-  cablea las syscalls, los handles y las wait queues.
+- Las syscalls 41-53 y 55 (`socket`, `socketpair`, `bind`, `connect`,
+  `listen`, `accept`/`accept4`, `sendto`, `recvfrom`, `sendmsg`/`recvmsg`,
+  `shutdown`, `getsockname`, `getpeername`, `setsockopt`/`getsockopt`) usan
+  `FdObject::Socket`; `kernel` cablea los handles y las wait queues. `sendmsg` y
+  `recvmsg` recorren iovecs y control en todas las familias: netlink y
+  `AF_UNIX` con `SO_PASSCRED` entregan `SCM_CREDENTIALS`, y las opciones de
+  timestamp añaden `SCM_TIMESTAMP*`/`SCM_TIMESTAMPING*` con ABI OLD/NEW.
+  `unix.rs` implementa `AF_UNIX` stream/datagram con pathname/abstract,
+  `listen`/`accept`, `send_to` con origen, `Ucred` y derechos opacos
+  `Arc<dyn Any + Send + Sync>` por mensaje (`send_with_creds_rights`,
+  `send_to_with_creds_rights`, `recv_with_metadata`); los streams adjuntan
+  credenciales y derechos al primer byte y guardan credenciales de
+  propietario/peer para `SO_PEERCRED`. El kernel duplica/instala los fds,
+  cierra los no entregados y despierta a los waiters al escribir y cuando una
+  lectura drena capacidad (fuera de la ruta de finalización).
 - `recv`/`read` bloquean con `Pending::NetRead`; `send`/`write` no bloquean y
   `poll`/`epoll` se despiertan con `wake_net_waiters` cuando un `poll` de la
-  pila procesa una trama. `kernel` drena la NIC desde el timer, la salida de
-  syscall y el idle del scheduler.
+  pila procesa una trama o cambia la disponibilidad de un stream. `kernel`
+  drena la NIC desde el timer, la salida de syscall y el idle del scheduler.
 
 ## 10. netlink
 
 `NlMsgHeader` son 16 bytes little-endian. `NetlinkMessage::parse` valida
 `len >= 16` y `len <= buf.len()` y devuelve el payload. `NlAttrHeader` son 4
-bytes; `aligned_len()` redondea a múltiplos de 4 con `align()`.
+bytes; `aligned_len()` redondea a múltiplos de 4 con `align()`. Están
+definidos los flags `nlmsg_flags` y algunos tipos (NOOP, ERROR, DONE, OVERRUN,
+`RTM_*LINK`).
 
-Están definidos los flags `nlmsg_flags` y algunos tipos (NOOP, ERROR, DONE,
-OVERRUN, `RTM_*LINK`), pero no hay familias ni atributos concretos
-implementados ni registro de netlink en el kernel.
+`sockaddr_nl` mide 12 bytes en orden de host: `nl_family` (`AF_NETLINK = 16`),
+`nl_pad` ignorado, `nl_pid` y `nl_groups`. `decode_sockaddr_nl` exige longitud
+>= 12 y familia `AF_NETLINK`; `encode_sockaddr_nl` emite `nl_pad = 0`.
+`NetlinkSocket` existe para `NETLINK_ROUTE` (0) y `NETLINK_KOBJECT_UEVENT`
+(15), en `SOCK_RAW` o `SOCK_DGRAM`.
+
+### 10.1 Bind, puertos y grupos
+
+El socket comparte estado entre duplicados y se registra en una tabla global
+por `(protocolo, portid)` con `Weak`; `Drop` borra la entrada y las muertes se
+podan en cada búsqueda. Un `nl_pid = 0` pide autobind con un contador no nulo
+único; un pid ya usado por otro socket del mismo protocolo devuelve
+`EADDRINUSE`; rebindear el mismo socket con otro pid no nulo es `EINVAL` y
+`nl_pid = 0` conserva el pid ya asignado. Para `NETLINK_KOBJECT_UEVENT` se
+aceptan máscaras dentro de `KOBJECT_UEVENT_GROUPS = 3`: grupo 1 kernel, grupo 2
+udev y su combinación; los bits desconocidos son `EINVAL`. `ROUTE` guarda
+cualquier máscara.
+
+Semántica real de grupos, contrastada con systemd 262:
+
+- `MONITOR_GROUP_KERNEL = 1`: el manager de `systemd-udevd` liga este grupo y
+  espera `nl_pid = 0` y credenciales `0/0/0`; los uevent del kernel y el snapshot
+  de inventario solo se entregan aquí (`broadcast_uevent`, `push_event`,
+  `groups & 1`). El `nl_groups` de origen que ve `recvmsg` es 1.
+- `MONITOR_GROUP_UDEV = 2`: lo usa el monitor libudev/`udevadm monitor --udev`
+  y recibe los eventos ya procesados que el worker de udev envía por multicast.
+  El kernel no entrega uevent ni snapshot a sockets que solo tengan el grupo 2;
+  un socket con máscara 3 recibe uevent por el grupo 1 y multicast de usuario
+  por el 2 según el emisor.
+- `MONITOR_GROUP_NONE = 0`: monitor del worker de udevd; recibe por unicast del
+  manager (pid destino) y responde enviando el evento procesado al grupo 2.
+
+`NETLINK_ADD_MEMBERSHIP`/`NETLINK_DROP_MEMBERSHIP` se apoyan en
+`set_membership(group, add)`: la máscara se actualiza aunque el socket no esté
+ligado, `groups_mask()` la expone para `NETLINK_LIST_MEMBERSHIPS` y `bind`
+explícito la sustituye por su `nl_groups` (el autobind previo conserva la
+membresía). `NETLINK_KOBJECT_UEVENT` limita la máscara a los bits 1/2/3;
+`ROUTE` admite los 32 bits. `NETLINK_PKTINFO` sigue sin implementarse.
+
+### 10.2 Cola, envío y recepción
+
+Cada socket tiene una `VecDeque` de `Datagram { payload, source_pid,
+source_groups, creds }` acotada a 64 mensajes y 64 KiB
+(`MAX_QUEUED_MESSAGES`/`MAX_QUEUED_BYTES`); si se llena se descarta el nuevo,
+se incrementa `overflow` y no se bloquea. `recv`/`recv_message` no bloquean:
+sin datos devuelven `WouldBlock` (`EAGAIN`) y el llamador reintenta tras
+`poll`. `peek_len` devuelve la longitud del siguiente datagrama sin
+consumirlo; `kernel` la usa para la sonda `recv(fd, NULL, 0, MSG_PEEK |
+MSG_TRUNC)` de `systemd` (`next_datagram_size_fd`).
+
+`send_message(pid, groups, payload, creds)` es no bloqueante:
+
+- `(0, 0)` es el destino kernel por defecto y se acepta como descarte; un
+  payload vacío es `ENODATA`.
+- `pid != 0` resuelve el socket ligado del mismo protocolo: si no existe o se
+  cerró es `ECONNREFUSED`; si la cola destino está llena es `WouldBlock`.
+- `groups != 0` entrega a todos los sockets del protocolo que compartan algún
+  bit con la máscara pedida, salvo el emisor y el pid unicast si también se
+  indicó; cada copia guarda `source_groups = bound_groups & groups`. Las colas
+  llenas se descartan sin fallar al emisor.
+- El emisor se autoliga si no lo estaba para tener `source_pid`.
+- `KOBJECT_UEVENT` limita la máscara destino a `KOBJECT_UEVENT_GROUPS`.
+
+Los uevent del kernel usan `source_pid = 0`, `source_groups = 1` y
+`Ucred { pid: 0, uid: 0, gid: 0 }`. `recv_message` devuelve además
+`truncated`; `recv` conserva la firma que solo devuelve bytes copiados.
+`kernel` traduce el estado a `recvfrom`/`recvmsg`: `sockaddr_nl` de origen con
+pid y máscara de grupo, y `SCM_CREDENTIALS` mediante `recvmsg` cuando el socket
+tiene `SO_PASSCRED`. `NETLINK_ROUTE` sigue sin atributos ni kernel input; su
+tráfico usuario-usuario usa el mismo motor.

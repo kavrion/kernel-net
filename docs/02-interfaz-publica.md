@@ -34,5 +34,28 @@ Detalle canónico: [`tecnica/01-arquitectura-formatos.md`](tecnica/01-arquitectu
   `SocketTable` con descriptores desde 3.
 - `netdev`: trait `NetDevice` y `NetdevFlags`.
 - `loopback`: `LoopbackDevice` con MTU 65536, cola acotada y `set_up`.
-- `netlink`: `NlMsgHeader`, `NlMsgFlags`, `NetlinkMessage`, `NlAttrHeader` y
-  alineación.
+- `unix`: `UnixAddr` (`Path`/`Abstract`), `UnixSocketType`
+  (`Stream`/`Datagram`), `UnixSocket`, `UnixRights`
+  (`Arc<dyn Any + Send + Sync>` opaco para `SCM_RIGHTS`), `UnixReceived`,
+  `decode_addr`/`encode_addr`, `SOCKADDR_UN_LEN`, `UNIX_PATH_MAX`,
+  `UNIX_STREAM_CAPACITY`, `UNIX_DATAGRAM_MAX`, `UNIX_DATAGRAM_SIZE` y
+  `UNIX_MAX_BACKLOG`. `UnixSocket` expone `bind`, `connect`/`connect_with_creds`,
+  `listen`, `accept`, `send`, `send_to`, `recv`, `recv_from`, `shutdown`,
+  `local_addr`/`peer_addr`, `readable`/`writable`/`hangup`,
+  `set_owner_creds`/`set_peer_creds`/`peer_creds`, las variantes con
+  credenciales `send_with_creds`, `send_to_with_creds`,
+  `recv_from_with_creds`, las variantes con derechos
+  `send_with_creds_rights`, `send_to_with_creds_rights` y
+  `recv_with_metadata` (devuelve `UnixReceived` con origen, `Ucred`, derechos,
+  longitud y truncado). Los datagramas guardan `Ucred` y derechos por mensaje;
+  los streams adjuntan credenciales y derechos al primer byte y difieren el
+  siguiente segmento con derechos para no perderlos.
+- `netlink`: `NlMsgHeader`, `NlMsgFlags`, `NetlinkMessage`, `NlAttrHeader`,
+  `NetlinkProtocol`, `NetlinkSocketType`, `NetlinkSocket`,
+  `NetlinkReceived`, `broadcast_uevent`, `encode_sockaddr_nl`/
+  `decode_sockaddr_nl`, `SOCKADDR_NL_LEN`, `MAX_QUEUED_MESSAGES`,
+  `MAX_QUEUED_BYTES`, `KOBJECT_UEVENT_KERNEL_GROUP`,
+  `KOBJECT_UEVENT_UDEV_GROUP` y `KOBJECT_UEVENT_GROUPS`. `NetlinkSocket`
+  expone `bind`, `local_addr`, `send_message`, `push_event`,
+  `recv_message`/`recv`, `peek_len`, `set_membership`, `groups_mask`,
+  `readable`, `writable`, `overflow_count` y `queued_messages`.

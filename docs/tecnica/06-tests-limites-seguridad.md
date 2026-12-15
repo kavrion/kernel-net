@@ -13,17 +13,17 @@ Parte de la [documentación técnica](../tecnica.md) de kernel-net.
 | `ipv4` | 6 | versión/IHL/longitudes, checksum, fragmentos |
 | `udp` | 3 | roundtrip y longitudes inválidas |
 | `tcp` | 8 | apertura/cierre activo y pasivo, `EPROTO`, cabecera |
-| `dhcp` | 11 | códec, opciones, OFFER/REQUEST/ACK/NAK, mala longitud y estados |
+| `unix` | 20 | pares stream/datagram, EOF/shutdown, pathname/abstract, `listen`/`accept`, backlog, `send_to`, credenciales por segmento y datagrama, y no-bloqueo |
 | `socket` | 3 | alta/baja de descriptores, `EMFILE`, `EBADF` |
 | `netdev` | 1 | flags y valores Linux |
 | `loopback` | 5 | MTU, roundtrip, cola, down, límite |
-| `netlink` | 5 | longitudes, alineación, atributos |
+| `netlink` | 28 | longitudes/alineación/atributos, `sockaddr_nl`, bind 1/2/3 y duplicados, snapshot, unicast, multicast, colas llenas, cierre, metadatos, credenciales de origen, membresía y `peek_len` |
 | `tests/stack.rs` | 16 | ARP, ICMP, UDP, puertos, colas y acceso a la pila |
 | `tests/stack_ipv4.rs` | 7 | IPv4, checksum, broadcast/gateway y descarte |
 | `tests/tcp_stack.rs` | 11 | handshake, datos, MSS, FIN/RST, checksum y límites |
 | `tests/tcp_server.rs` | 12 | listen/accept, SYN_RECEIVED, datos, FIN/RST, backlog y handles |
 | `tests/dhcp.rs` | 11 | DISCOVER/OFFER/REQUEST/ACK/NAK, opciones, cotas y estados |
-| **Total** | **106** | 49 unitarios + 57 de integración |
+| **Total** | **149** | 92 unitarios + 57 de integración |
 
 Los unitarios viven en `#[cfg(test)] mod tests` dentro de cada módulo. La
 integración de la pila usa `tests/support/mod.rs` como `NetDevice` fake y no
@@ -45,7 +45,18 @@ helpers propios.
   rebinding, relay, servidor ni timers.
 - Sin IPv6, NAT, netfilter, DNS aplicado ni TLS (parte de userland o fuera de
   v1).
-- netlink solo define cabeceras y validación; sin familias registradas.
+- netlink no tiene productor hotplug (el inventario se reproduce al bind del
+  grupo 1), `ROUTE` no implementa atributos ni input del kernel, la cola
+  descarta el mensaje nuevo al llenarse y no hay `NETLINK_PKTINFO` ni filtros
+  BPF reales (el kernel valida y acepta `SO_ATTACH_FILTER` como no-op y el
+  filtrado se hace en userspace). `SOL_NETLINK` cubre
+  `NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/`LIST_MEMBERSHIPS`.
+  `KOBJECT_UEVENT` está limitado a los grupos 1, 2 y 3; Linux expone más bits
+  de grupo pero udev/systemd solo usan esos.
+- `AF_UNIX` no materializa inodos VFS para pathnames; no guarda credenciales
+  por escritura en streams (solo en datagramas y en el `Ucred` de peer
+  conocido) y los derechos `SCM_RIGHTS` son handles opacos de `kernel-net`
+  cuya propiedad y limpieza viven en el wrapper de `kernel`.
 
 ## 13. Dependencias y seguridad
 
