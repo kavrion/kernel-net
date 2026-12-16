@@ -193,7 +193,9 @@ por defecto es `lo` (`ifindex = 1`, tipo `ARPHRD_LOOPBACK`, flags
 `127.0.0.1/8` (scope host, broadcast `127.255.255.255`) y `::1/128` (scope
 host). `clear_route_provider` retira el provider y reinicia ese inventario.
 
-El `kernel` instala su inventario con `set_route_provider(Arc<dyn RouteProvider>)`.
+El `kernel` instala su provider con `set_route_provider(Arc<dyn RouteProvider>)`
+en `kernel/src/net/route.rs` (inventario `lo` + interfaz activa y broadcast al
+publicar la pila).
 `RouteProvider` exige `snapshot() -> RouteSnapshot { links, addrs }` y ofrece
 `set_link_flags`, `add_addr` y `del_addr` con implementación por defecto
 `EOPNOTSUPP` para providers de solo lectura. Un provider de solo lectura que

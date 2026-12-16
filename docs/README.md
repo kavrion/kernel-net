@@ -241,9 +241,10 @@ Límites actuales:
   origen/credenciales en `recv_message`, `set_membership`/`groups_mask` para
   `NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/`LIST_MEMBERSHIPS`) y `ROUTE`
   comparte bind/cola/entrega y añade inventario/provider, loopback por defecto,
-  peticiones GET/NEW/SET/DEL con ACK/errores y broadcast hotplug por API; no
-  modela rutas (`GETROUTE` vacío), ni `NETLINK_PKTINFO`, ni hay aún provider
-  conectado en `kernel`.
+  peticiones GET/NEW/SET/DEL con ACK/errores y broadcast hotplug por API; el
+  kernel conecta su provider en `kernel/src/net/route.rs` (inventario `lo` +
+  interfaz activa e inventario/hotplug al publicar la pila). No modela rutas
+  reales (`GETROUTE` vacío) ni `NETLINK_PKTINFO`.
 - `AF_UNIX` transporta derechos `SCM_RIGHTS` como handles opacos en el mensaje
   (el kernel los duplica/instala y libera al descartar o truncar); los streams
   adjuntan derechos al primer byte y guardan credenciales de peer solo si el
@@ -260,9 +261,10 @@ Deuda y próximos pasos coherentes con F3.3:
 3. Checksum UDP de salida y reensamblado de fragmentos IPv4.
 4. Aplicación de DHCP/DNS al arranque, temporizadores de descubrimiento y
    renovación, e interfaz múltiple con rutas.
-5. netlink: conectar el provider y el hotplug de `ROUTE` en `kernel`,
-   modelar rutas reales, `NETLINK_PKTINFO`, uevent escribible de otros
-   subsistemas y fuzzing de los payloads.
+5. netlink: el provider de `ROUTE` y el inventario/hotplug al arranque ya están
+   conectados en `kernel`; faltan rutas reales, `NETLINK_PKTINFO`, hotplug
+   dinámico de otros subsistemas, uevent escribible general y fuzzing de los
+   payloads.
 6. Fuzzing de los parsers ARP/IPv4/TCP/DHCP y del demultiplexado de la pila.
 
 Para `xpm`/`xpkg`, la descarga por HTTP/TLS y la verificación de firmas siguen

@@ -58,7 +58,8 @@ helpers propios.
   `NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/`LIST_MEMBERSHIPS`.
   `KOBJECT_UEVENT` está limitado a los grupos 1, 2 y 3; Linux expone más bits
   de grupo pero udev/systemd solo usan esos.
-- `AF_UNIX` no materializa inodos VFS para pathnames; no guarda credenciales
+- `AF_UNIX` en este crate no materializa inodos VFS para pathnames (el kernel
+  crea el nodo `S_IFSOCK` en el VFS al hacer `bind`); no guarda credenciales
   por escritura en streams (solo en datagramas, mensajes seqpacket y en el
   `Ucred` de peer conocido) y los derechos `SCM_RIGHTS` son handles opacos de
   `kernel-net` cuya propiedad y limpieza viven en el wrapper de `kernel`.
