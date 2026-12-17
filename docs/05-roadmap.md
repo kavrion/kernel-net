@@ -19,9 +19,10 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
 
 ## Pendientes obligatorios del propietario
 
-1. Identidad del kernel Kavrion sin romper la ABI Linux.
-2. Reducir el tiempo de arranque.
-3. Garantizar la instalación completa de `xinstall`.
+1. Identidad del kernel Kavrion sin romper la ABI Linux: cerrada (2026-12-17).
+2. Reducir el tiempo de arranque: cerrado (~28 s de pared).
+3. Garantizar la instalación completa de `xinstall`: cerrada con validación
+   post-instalación y autoinstalación `cidata`.
 
 ## Límites a tener en cuenta
 
@@ -29,4 +30,4 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
   responde echo reply en `NetStack`.
 - El DNS externo no es verificable en el entorno de pruebas actual.
 - LUKS y btrfs quedan fuera del MVP.
-- El taint `old-kernel` aparece porque `uname` informa 0.1.0.
+- La identidad ya es Kavrion (`uname` `0.1.0-kavrion`); systemd mantiene el aviso/taint `old-kernel` por el número 0.1.0 (menor que 5.14), benigno.

@@ -95,9 +95,10 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
 
 - Host: `cargo test` del workspace, clippy para host y UEFI, y `cargo fmt`
   pasan sin errores.
-- QEMU/OVMF: arranque final en ~41 s; NetworkManager muestra `lo` y `eth0`
+- QEMU/OVMF: arranque final en ~28 s de pared (250ms kernel + 24.897s userspace); NetworkManager muestra `lo` y `eth0`
   como connected (externally); `ip a`, `ip route` y las pruebas HTTP/TCP contra
-  `10.0.2.2` funcionan; 0 unidades systemd fallidas y el único `errno`
+  `10.0.2.2` funcionan; validación post-instalación superada; `polkit.service` falla en el perfil
+  `core` mínimo (falta `polkitd`), limitación conocida; el único `errno`
   observado es `enosys` (467), benigno.
 
 ## Limitaciones observadas y pendientes obligatorios
@@ -106,8 +107,7 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
   kernel; este crate solo responde echo reply dentro de `NetStack`.
 - El DNS externo no se puede verificar en el entorno de pruebas actual.
 - LUKS y btrfs quedan fuera del MVP.
-- El taint `old-kernel` aparece porque `uname` informa 0.1.0.
-- Pendientes obligatorios del propietario:
-  1. Identidad del kernel Kavrion sin romper la ABI Linux.
-  2. Reducir el tiempo de arranque.
-  3. Garantizar la instalación completa de `xinstall`.
+- La identidad ya es Kavrion (`uname` `0.1.0-kavrion`); systemd mantiene el aviso/taint `old-kernel` por el número 0.1.0 (menor que 5.14), benigno.
+- Pendientes obligatorios del propietario (cerrados el 2026-12-17):
+  identidad Kavrion, arranque ~28 s de pared e instalación completa de
+  `xinstall` con validación post-instalación.

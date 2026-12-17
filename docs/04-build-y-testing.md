@@ -25,9 +25,10 @@ La última validación en local pasó sin errores:
 
 ## Resultado QEMU/OVMF
 
-La última ejecución de QEMU/OVMF tardó ~41 s. NetworkManager muestra `lo` y
+La última ejecución de QEMU/OVMF tardó ~28 s de pared (250ms kernel + 24.897s userspace). NetworkManager muestra `lo` y
 `eth0` como connected (externally); `ip a`, `ip route` y las pruebas HTTP/TCP
-contra `10.0.2.2` funcionan; 0 unidades systemd fallidas; el único `errno`
+contra `10.0.2.2` funcionan; validación post-instalación superada; `polkit.service` falla en el perfil
+`core` mínimo (falta `polkitd`), limitación conocida; el único `errno`
 observado es `enosys` (467), benigno.
 
 `ping` no funciona porque faltan sockets ICMP `SOCK_DGRAM`/`SOCK_RAW`; el DNS

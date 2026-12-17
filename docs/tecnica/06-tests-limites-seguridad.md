@@ -33,10 +33,9 @@ requiere hardware ni red real; `tests/dhcp.rs` prueba el códec/estado puro con
 helpers propios.
 
 Validación local vigente: `cargo test` del workspace, clippy para host y UEFI
-y `cargo fmt` pasan sin errores. La última ejecución QEMU/OVMF tardó ~41 s;
+y `cargo fmt` pasan sin errores. La última ejecución QEMU/OVMF tardó ~28 s de pared (250ms kernel + 24.897s userspace);
 NetworkManager muestra `lo` y `eth0` como connected (externally); `ip a`,
-`ip route` y las pruebas HTTP/TCP contra `10.0.2.2` funcionan; 0 unidades
-systemd fallidas; el único `errno` observado es `enosys` (467), benigno.
+`ip route` y las pruebas HTTP/TCP contra `10.0.2.2` funcionan; validación post-instalación superada; `polkit.service` falla en el perfil `core` mínimo (falta `polkitd`), limitación conocida; el único `errno` observado es `enosys` (467), benigno.
 
 ## 12. Limitaciones
 
@@ -92,8 +91,9 @@ systemd fallidas; el único `errno` observado es `enosys` (467), benigno.
 - Limitaciones observadas en la integración: `ping` falla porque faltan
   sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` en el kernel (este crate solo compone
   echo reply en `NetStack`); el DNS externo no es verificable en el entorno de
-  pruebas; LUKS y btrfs quedan fuera del MVP; el taint `old-kernel` aparece
-  porque `uname` informa 0.1.0.
+  pruebas; LUKS y btrfs quedan fuera del MVP; la identidad ya es Kavrion
+  (`uname` `0.1.0-kavrion`); systemd mantiene el aviso/taint `old-kernel` por el
+  número 0.1.0 (menor que 5.14), benigno.
 
 ## 13. Dependencias y seguridad
 

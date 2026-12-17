@@ -219,10 +219,9 @@ levanta un servidor UDP en `10.0.2.2:45678` y exige `net: ok` y
 defecto (`NET=1`, `TCP=1`) y los omite con el valor `0`.
 
 Validación local vigente: `cargo test` del workspace, clippy para host y UEFI
-y `cargo fmt` pasan sin errores. La última ejecución QEMU/OVMF tardó ~41 s;
+y `cargo fmt` pasan sin errores. La última ejecución QEMU/OVMF tardó ~28 s de pared (250ms kernel + 24.897s userspace);
 NetworkManager muestra `lo` y `eth0` como connected (externally); `ip a`,
-`ip route` y las pruebas HTTP/TCP contra `10.0.2.2` funcionan; 0 unidades
-systemd fallidas; el único `errno` observado es `enosys` (467), benigno.
+`ip route` y las pruebas HTTP/TCP contra `10.0.2.2` funcionan; validación post-instalación superada; `polkit.service` falla en el perfil `core` mínimo (falta `polkitd`), limitación conocida; el único `errno` observado es `enosys` (467), benigno.
 
 ## Límites, deuda y próximos pasos
 
@@ -290,9 +289,10 @@ Deuda y próximos pasos coherentes con F3.3:
 
 Pendientes obligatorios del propietario:
 
-1. Identidad del kernel Kavrion sin romper la ABI Linux.
-2. Reducir el tiempo de arranque.
-3. Garantizar la instalación completa de `xinstall`.
+1. Identidad del kernel Kavrion sin romper la ABI Linux: cerrada (2026-12-17).
+2. Reducir el tiempo de arranque: cerrado (~28 s de pared).
+3. Garantizar la instalación completa de `xinstall`: cerrada con validación
+   post-instalación y autoinstalación `cidata`.
 
 Para `xpm`/`xpkg`, la descarga por HTTP/TLS y la verificación de firmas siguen
 siendo trabajo de userland sobre esta pila.
