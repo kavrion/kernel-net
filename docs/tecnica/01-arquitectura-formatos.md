@@ -53,7 +53,7 @@ la hace `kernel::net` con sus propios puertos UDP/TCP y `FdObject::Socket`.
 | `loopback` | Interfaz `lo` en memoria |
 | `unix` | `sockaddr_un`, registro pathname/abstract, sockets stream/datagram/seqpacket y credenciales/derechos por segmento o mensaje |
 | `unix/seqpacket` | Canal bidireccional acotado de mensajes para `SOCK_SEQPACKET`: límites, truncado, backpressure, shutdown/cierre y readiness |
-| `netlink` | `nlmsghdr`, `nlattr`, `sockaddr_nl`, grupos `KOBJECT_UEVENT`, socket con cola/registro, envío unicast/multicast y membresía (`netlink/socket.rs`) |
+| `netlink` | `nlmsghdr`, `nlattr`, `sockaddr_nl`, grupos `KOBJECT_UEVENT`, socket con cola/registro, envío unicast/multicast, membresía y opciones `SOL_NETLINK`; `ROUTE` de laboratorio y `GENERIC` mínimo en submódulos |
 
 `lib.rs` solo declara módulos y reexporta la API pública; no contiene lógica.
 

@@ -1,22 +1,27 @@
 //! Route inventory, provider hook, default loopback and hotplug broadcasts.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use kernel_abi::Errno;
-use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use crate::addr::{Ipv4Addr, MacAddr};
-use crate::netlink::{RTM_DELADDR, RTM_DELLINK, RTM_NEWADDR, RTM_NEWLINK};
+use crate::netlink::{
+    RTM_DELADDR, RTM_DELLINK, RTM_DELNEIGH, RTM_DELROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWNEIGH,
+    RTM_NEWROUTE,
+};
 
 use super::super::socket::broadcast_route_message;
+use super::apply::route_snapshot;
+use super::entries::{RouteEntry, RouteNeighbor};
+use super::route_wire::{encode_neighbor_event, encode_route_event};
 use super::wire::{
     AF_INET, AF_INET6, ARPHRD_ETHER, ARPHRD_LOOPBACK, IF_OPER_DOWN, IF_OPER_UNKNOWN, IFF_BROADCAST,
     IFF_MULTICAST, LOOPBACK_FLAGS, RT_SCOPE_HOST, RT_SCOPE_UNIVERSE, RTNLGRP_IPV4_IFADDR,
-    RTNLGRP_IPV6_IFADDR, RTNLGRP_LINK, encode_addr_event, encode_link_event,
+    RTNLGRP_IPV4_ROUTE, RTNLGRP_IPV6_IFADDR, RTNLGRP_IPV6_ROUTE, RTNLGRP_LINK, RTNLGRP_NEIGH,
+    encode_addr_event, encode_link_event,
 };
 
 pub const DEFAULT_LOOPBACK_IFINDEX: u32 = 1;
@@ -46,6 +51,14 @@ impl RouteIp {
         match self {
             Self::V4(_) => 32,
             Self::V6(_) => 128,
+        }
+    }
+
+    /// Whether this is the all-zero unspecified address.
+    pub fn is_unspecified(self) -> bool {
+        match self {
+            Self::V4(address) => address.is_unspecified(),
+            Self::V6(address) => address.iter().all(|byte| *byte == 0),
         }
     }
 
@@ -116,7 +129,7 @@ impl RouteLink {
         Self {
             ifindex,
             name: String::from(name),
-            kind: String::from("ether"),
+            kind: String::new(),
             link_type: ARPHRD_ETHER,
             flags: IFF_BROADCAST | IFF_MULTICAST,
             change: 0,
@@ -191,19 +204,24 @@ impl RouteAddr {
     }
 }
 
-/// Complete link and address snapshot served to rtnetlink requests.
+/// Complete link, address, route and neighbor snapshot served to rtnetlink.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RouteSnapshot {
     pub links: Vec<RouteLink>,
     pub addrs: Vec<RouteAddr>,
+    pub routes: Vec<RouteEntry>,
+    pub neighbors: Vec<RouteNeighbor>,
 }
 
 impl RouteSnapshot {
-    /// Default inventory with `lo` and `127.0.0.1/8`, `::1/128`.
+    /// Default inventory with `lo`, `127.0.0.1/8`, `::1/128` and loopback
+    /// routes.
     pub fn loopback() -> Self {
         Self {
             links: vec![RouteLink::loopback()],
             addrs: vec![RouteAddr::loopback_ipv4(), RouteAddr::loopback_ipv6()],
+            routes: vec![RouteEntry::loopback_ipv4(), RouteEntry::loopback_ipv6()],
+            neighbors: Vec::new(),
         }
     }
 
@@ -244,148 +262,22 @@ pub trait RouteProvider: Send + Sync {
     fn del_addr(&self, _addr: &RouteAddr) -> KernelResult<()> {
         Err(KernelError::Abi(Errno::EOPNOTSUPP))
     }
-}
 
-struct RouteState {
-    provider: Option<Arc<dyn RouteProvider>>,
-    default: Option<RouteSnapshot>,
-    loopback_override: Option<u32>,
-}
-
-impl RouteState {
-    const fn new() -> Self {
-        Self {
-            provider: None,
-            default: None,
-            loopback_override: None,
-        }
+    fn add_route(&self, _route: &RouteEntry) -> KernelResult<()> {
+        Err(KernelError::Abi(Errno::EOPNOTSUPP))
     }
 
-    fn ensure_default(&mut self) -> &mut RouteSnapshot {
-        self.default.get_or_insert_with(RouteSnapshot::loopback)
+    fn del_route(&self, _route: &RouteEntry) -> KernelResult<()> {
+        Err(KernelError::Abi(Errno::EOPNOTSUPP))
     }
-}
 
-static ROUTE_STATE: SpinLock<RouteState> = SpinLock::new(RouteState::new());
+    fn add_neighbor(&self, _neighbor: &RouteNeighbor) -> KernelResult<()> {
+        Err(KernelError::Abi(Errno::EOPNOTSUPP))
+    }
 
-/// Install a dynamic route provider, replacing any previous one.
-pub fn set_route_provider(provider: Arc<dyn RouteProvider>) {
-    let mut state = ROUTE_STATE.lock();
-    state.provider = Some(provider);
-    state.loopback_override = None;
-}
-
-/// Remove the provider and reset the default loopback inventory.
-pub fn clear_route_provider() {
-    let mut state = ROUTE_STATE.lock();
-    state.provider = None;
-    state.default = None;
-    state.loopback_override = None;
-}
-
-/// Return the current provider snapshot or the default loopback inventory.
-pub fn route_snapshot() -> RouteSnapshot {
-    let provider = {
-        let state = ROUTE_STATE.lock();
-        state.provider.clone()
-    };
-    if let Some(provider) = provider {
-        let mut snapshot = provider.snapshot();
-        let overlay = ROUTE_STATE.lock().loopback_override;
-        if let Some(flags) = overlay
-            && let Some(link) = snapshot.link_mut(DEFAULT_LOOPBACK_IFINDEX)
-            && link.kind == DEFAULT_LOOPBACK_KIND
-        {
-            link.flags = flags;
-        }
-        return snapshot;
+    fn del_neighbor(&self, _neighbor: &RouteNeighbor) -> KernelResult<()> {
+        Err(KernelError::Abi(Errno::EOPNOTSUPP))
     }
-    let mut state = ROUTE_STATE.lock();
-    state.ensure_default().clone()
-}
-
-fn provider() -> Option<Arc<dyn RouteProvider>> {
-    ROUTE_STATE.lock().provider.clone()
-}
-
-/// Apply a validated link flag change to the provider or default inventory.
-///
-/// A read-only provider that returns `EOPNOTSUPP` for the loopback still gets
-/// a successful `RTM_NEWLINK`/`RTM_SETLINK`: the loopback flags are kept as an
-/// overlay applied to subsequent snapshots.
-pub(crate) fn apply_link_flags(ifindex: u32, flags: u32, is_loopback: bool) -> KernelResult<()> {
-    if let Some(provider) = provider() {
-        return match provider.set_link_flags(ifindex, flags) {
-            Ok(()) => {
-                let mut state = ROUTE_STATE.lock();
-                if ifindex == DEFAULT_LOOPBACK_IFINDEX {
-                    state.loopback_override = None;
-                }
-                Ok(())
-            }
-            Err(KernelError::Abi(Errno::EOPNOTSUPP))
-                if is_loopback && ifindex == DEFAULT_LOOPBACK_IFINDEX =>
-            {
-                ROUTE_STATE.lock().loopback_override = Some(flags);
-                Ok(())
-            }
-            Err(error) => Err(error),
-        };
-    }
-    let mut state = ROUTE_STATE.lock();
-    let snapshot = state.ensure_default();
-    let Some(link) = snapshot.link_mut(ifindex) else {
-        return Err(KernelError::Abi(Errno::ENODEV));
-    };
-    if !is_loopback && link.link_type != ARPHRD_LOOPBACK {
-        return Err(KernelError::Abi(Errno::EOPNOTSUPP));
-    }
-    if link.kind != DEFAULT_LOOPBACK_KIND && is_loopback {
-        return Err(KernelError::Abi(Errno::ENODEV));
-    }
-    link.flags = flags;
-    Ok(())
-}
-
-/// Add or update an address in the provider or default inventory.
-pub(crate) fn apply_add_addr(addr: &RouteAddr) -> KernelResult<()> {
-    if let Some(provider) = provider() {
-        return provider.add_addr(addr);
-    }
-    let mut state = ROUTE_STATE.lock();
-    let snapshot = state.ensure_default();
-    if snapshot.link(addr.ifindex).is_none() {
-        return Err(KernelError::Abi(Errno::ENODEV));
-    }
-    let existing = snapshot
-        .addrs
-        .iter_mut()
-        .find(|entry| entry.ifindex == addr.ifindex && entry.address == addr.address);
-    match existing {
-        Some(entry) => *entry = addr.clone(),
-        None => snapshot.addrs.push(addr.clone()),
-    }
-    Ok(())
-}
-
-/// Delete an address from the provider or default inventory.
-pub(crate) fn apply_del_addr(addr: &RouteAddr) -> KernelResult<()> {
-    if let Some(provider) = provider() {
-        return provider.del_addr(addr);
-    }
-    let mut state = ROUTE_STATE.lock();
-    let snapshot = state.ensure_default();
-    if snapshot.link(addr.ifindex).is_none() {
-        return Err(KernelError::Abi(Errno::ENODEV));
-    }
-    let before = snapshot.addrs.len();
-    snapshot
-        .addrs
-        .retain(|entry| !(entry.ifindex == addr.ifindex && entry.address == addr.address));
-    if snapshot.addrs.len() == before {
-        return Err(KernelError::Abi(Errno::EADDRNOTAVAIL));
-    }
-    Ok(())
 }
 
 /// Broadcast `RTM_NEWLINK`/`RTM_DELLINK` to sockets in `RTNLGRP_LINK`.
@@ -418,4 +310,28 @@ pub fn broadcast_route_addr(addr: &RouteAddr, added: bool) -> usize {
     let msg_type = if added { RTM_NEWADDR } else { RTM_DELADDR };
     let message = encode_addr_event(msg_type, addr, &fallback);
     broadcast_route_message(group, &message)
+}
+
+/// Broadcast `RTM_NEWROUTE`/`RTM_DELROUTE` to the route multicast group for
+/// the entry family (`RTNLGRP_IPV4_ROUTE` or `RTNLGRP_IPV6_ROUTE`).
+///
+/// Returns the number of sockets that accepted the datagram.
+pub fn broadcast_route_entry(route: &RouteEntry, added: bool) -> usize {
+    let group = match route.family {
+        AF_INET => RTNLGRP_IPV4_ROUTE,
+        AF_INET6 => RTNLGRP_IPV6_ROUTE,
+        _ => return 0,
+    };
+    let msg_type = if added { RTM_NEWROUTE } else { RTM_DELROUTE };
+    let message = encode_route_event(msg_type, route);
+    broadcast_route_message(group, &message)
+}
+
+/// Broadcast `RTM_NEWNEIGH`/`RTM_DELNEIGH` to `RTNLGRP_NEIGH`.
+///
+/// Returns the number of sockets that accepted the datagram.
+pub fn broadcast_route_neighbor(neighbor: &RouteNeighbor, added: bool) -> usize {
+    let msg_type = if added { RTM_NEWNEIGH } else { RTM_DELNEIGH };
+    let message = encode_neighbor_event(msg_type, neighbor);
+    broadcast_route_message(RTNLGRP_NEIGH, &message)
 }

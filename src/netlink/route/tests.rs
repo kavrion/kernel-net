@@ -11,7 +11,7 @@ use crate::netlink::{
     NLA_F_NESTED, NLA_TYPE_MASK, NLMSG_DONE, NLMSG_ERROR, NLMSG_HDRLEN, NLMSG_NOOP, NLMSG_OVERRUN,
     NetlinkMessage, NetlinkProtocol, NetlinkSocket, NetlinkSocketType, NlMsgFlags, NlMsgHeader,
     RTM_DELADDR, RTM_DELLINK, RTM_GETADDR, RTM_GETLINK, RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK,
-    RTM_SETLINK, TEST_LOCK, align,
+    RTM_NEWROUTE, RTM_SETLINK, TEST_LOCK, align,
 };
 
 use super::*;
@@ -32,7 +32,7 @@ pub(super) fn request(
     out
 }
 
-pub(super) fn push_test_attr(out: &mut Vec<u8>, attr_type: u16, payload: &[u8]) {
+pub(crate) fn push_test_attr(out: &mut Vec<u8>, attr_type: u16, payload: &[u8]) {
     let length = (4 + payload.len()) as u16;
     out.extend_from_slice(&length.to_le_bytes());
     out.extend_from_slice(&attr_type.to_le_bytes());
@@ -67,7 +67,7 @@ pub(super) fn send_and_drain(socket: &NetlinkSocket, bytes: &[u8]) -> Vec<Vec<u8
     drain_messages(socket)
 }
 
-pub(super) fn parse_message(bytes: &[u8]) -> NetlinkMessage<'_> {
+pub(crate) fn parse_message(bytes: &[u8]) -> NetlinkMessage<'_> {
     NetlinkMessage::parse(bytes).unwrap()
 }
 
@@ -419,21 +419,32 @@ fn getaddr_single_query_filters_family_and_unknown_index() {
 }
 
 #[test]
-fn getroute_dump_is_empty_and_single_is_eopnotsupp() {
+fn getroute_dump_reports_loopback_routes_and_unknown_family_errors() {
     let _guard = TEST_LOCK.lock().unwrap();
     clear_route_provider();
     let socket = route_socket();
 
     let bytes = request(
         RTM_GETROUTE,
-        NlMsgFlags::REQUEST | NlMsgFlags::DUMP,
+        NlMsgFlags::REQUEST | NlMsgFlags::DUMP | NlMsgFlags::ACK,
         51,
         5,
         &[],
     );
     let messages = send_and_drain(&socket, &bytes);
-    assert_eq!(messages.len(), 1);
-    let done = parse_message(&messages[0]);
+    assert_eq!(messages.len(), 3, "two loopback routes plus NLMSG_DONE");
+    for message in &messages[..2] {
+        let route = parse_message(message);
+        assert_eq!(route.header.msg_type, RTM_NEWROUTE);
+        assert_eq!(route.header.seq, 51);
+        assert_eq!(route.header.pid, 5);
+        assert!(NlMsgFlags(route.header.flags).contains(NlMsgFlags::MULTI));
+        let rtm = RtMsg::parse(route.payload).unwrap();
+        assert_eq!(rtm.route_type, RTN_UNICAST);
+        assert_eq!(rtm.protocol, RTPROT_KERNEL);
+        assert_eq!(rtm.table, RT_TABLE_MAIN as u8);
+    }
+    let done = parse_message(&messages[2]);
     assert_eq!(done.header.msg_type, NLMSG_DONE);
     assert_eq!(done.header.seq, 51);
     assert_eq!(done.header.pid, 5);
@@ -447,7 +458,7 @@ fn getroute_dump_is_empty_and_single_is_eopnotsupp() {
     );
     let messages = send_and_drain(&socket, &bytes);
     assert_eq!(messages.len(), 1);
-    assert_error(&messages[0], 52, 5, Errno::EOPNOTSUPP);
+    assert_error(&messages[0], 52, 5, Errno::EAFNOSUPPORT);
 }
 
 #[test]
@@ -481,9 +492,10 @@ fn validation_rejects_bad_frames_and_handles_multiple_messages() {
     unaligned[0..4].copy_from_slice(&17u32.to_le_bytes());
     unaligned[4..6].copy_from_slice(&NLMSG_NOOP.to_le_bytes());
     assert_eq!(
-        socket.send_message(0, 0, &unaligned, creds).err().unwrap(),
-        KernelError::InvalidArgument
+        socket.send_message(0, 0, &unaligned, creds),
+        Ok(unaligned.len())
     );
+    assert!(!socket.readable());
 
     let noop = request(NLMSG_NOOP, NlMsgFlags::empty(), 2, 2, &[]);
     assert_eq!(socket.send_message(0, 0, &noop, creds), Ok(noop.len()));

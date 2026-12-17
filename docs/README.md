@@ -105,9 +105,9 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | `netdev` | [`netdev.rs`](../src/netdev.rs) | Contrato de interfaz de red y flags `IFF_*` | `NetDevice`, `NetdevFlags` | 1 |
 | `loopback` | [`loopback.rs`](../src/loopback.rs) | Interfaz `lo` en memoria con cola acotada | `LoopbackDevice` | 5 |
 | `unix` | [`unix.rs`](../src/unix.rs), [`unix/seqpacket.rs`](../src/unix/seqpacket.rs), [`unix/addr_tests.rs`](../src/unix/addr_tests.rs) | Sockets locales stream/datagram/seqpacket, pathname/abstract (con o sin NUL final), colas acotadas, límites de mensaje seqpacket y credenciales/derechos por segmento o mensaje | `UnixAddr`, `UnixSocket`, `UnixSocketType`, `UnixReceived`, `send_with_creds`, `recv_from_with_creds` | 31 |
-| `netlink` | [`netlink.rs`](../src/netlink.rs), [`netlink/socket.rs`](../src/netlink/socket.rs), [`netlink/route/`](../src/netlink/route/), [`netlink/tests.rs`](../src/netlink/tests.rs) | Cabeceras/atributos y `sockaddr_nl`; socket con cola acotada, registro `Weak` por protocolo/pid, grupos, envío unicast/multicast, membresía `SOL_NETLINK`, `broadcast_uevent` al grupo 1 y `NETLINK_ROUTE`: inventario/provider, loopback, GETLINK/GETADDR/GETROUTE, NEW/SETLINK, NEW/DELADDR, ACK/errores y hotplug multicast | `NetlinkSocket`, `NetlinkReceived`, `NlMsgHeader`, `NlMsgFlags`, `NlAttrHeader`, `broadcast_uevent`, `KOBJECT_UEVENT_*`, `set_membership`, `groups_mask`, `RouteSnapshot`, `RouteProvider`, `RouteLink`, `RouteAddr`, `set_route_provider`, `clear_route_provider`, `broadcast_route_link`, `broadcast_route_addr`, `IfInfoMsg`, `IfAddrMsg` | 43 |
+| `netlink` | [`netlink.rs`](../src/netlink.rs), [`netlink/socket.rs`](../src/netlink/socket.rs), [`netlink/queue.rs`](../src/netlink/queue.rs), [`netlink/options.rs`](../src/netlink/options.rs), [`netlink/generic.rs`](../src/netlink/generic.rs), [`netlink/route/`](../src/netlink/route/), [`netlink/tests.rs`](../src/netlink/tests.rs), [`netlink/socket_tests.rs`](../src/netlink/socket_tests.rs), [`netlink/generic_tests.rs`](../src/netlink/generic_tests.rs) | Cabeceras/atributos y `sockaddr_nl`; socket con cola acotada, registro `Weak` por protocolo/pid, grupos, envío unicast/multicast, membresía y opciones booleanas `SOL_NETLINK`, `PKTINFO`, `broadcast_uevent` al grupo 1, `NETLINK_ROUTE` de laboratorio (inventario/provider de enlaces, direcciones, rutas y vecinos, dumps GETLINK/GETADDR/GETROUTE/GETNEIGH, mutaciones NEW/SET de enlace y NEW/DEL de dirección/ruta/vecino, ACK/DONE con `nlmsg_pid` del emisor cuando el header llega a 0, hotplug multicast, tolerancia a padding final como Linux, Ethernet sin `IFLA_INFO_KIND`) y `NETLINK_GENERIC` mínimo (solo controlador) | `NetlinkSocket`, `NetlinkReceived`, `NetlinkOptions`, `NlMsgHeader`, `NlMsgFlags`, `NlAttrHeader`, `NetlinkProtocol`, `broadcast_uevent`, `KOBJECT_UEVENT_*`, `NETLINK_*`, `set_membership`, `groups_mask`, `RouteSnapshot`, `RouteProvider`, `RouteLink`, `RouteAddr`, `RouteEntry`, `RouteNeighbor`, `RouteIp`, `set_route_provider`, `clear_route_provider`, `broadcast_route_link`, `broadcast_route_addr`, `broadcast_route_entry`, `broadcast_route_neighbor`, `IfInfoMsg`, `IfAddrMsg`, `RtMsg`, `NdMsg` | 51 |
 
-Total actual: **175 tests de host** (118 unitarios y 57 de integración en
+Total actual: **183 tests de host** (126 unitarios y 57 de integración en
 `tests/`).
 
 ## Contratos con el kernel y reglas de dependencia
@@ -199,7 +199,10 @@ cargo check -p kernel-net
 Cobertura de host: parseo y formato de direcciones, checksum RFC 1071,
 Ethernet/ARP, IPv4 y fragmentos, UDP, estados TCP, tabla de sockets, flags de
 netdevice, loopback, cabeceras netlink, pila ARP/UDP/ICMP, cliente y servidor
-TCP con un `NetDevice` fake (`tests/support`), y códec/estado DHCP sin red.
+TCP con un `NetDevice` fake (`tests/support`), códec/estado DHCP sin red y
+rtnetlink de laboratorio (dumps, mutaciones, multicast, `SOL_NETLINK`,
+tolerancia a padding final, ACK con pid del emisor y Ethernet sin
+`IFLA_INFO_KIND`).
 
 Los smokes de guest ya existen y se ejecutan desde la raíz del workspace con la
 ESP preparada:
@@ -214,6 +217,12 @@ levanta un servidor UDP en `10.0.2.2:45678` y exige `net: ok` y
 `net: status=0`. `tcp-smoke.py` hace lo mismo con un servidor TCP de eco en
 `10.0.2.2:45679` y exige `tcp: ok` y `tcp: status=0`. La matriz los ejecuta por
 defecto (`NET=1`, `TCP=1`) y los omite con el valor `0`.
+
+Validación local vigente: `cargo test` del workspace, clippy para host y UEFI
+y `cargo fmt` pasan sin errores. La última ejecución QEMU/OVMF tardó ~41 s;
+NetworkManager muestra `lo` y `eth0` como connected (externally); `ip a`,
+`ip route` y las pruebas HTTP/TCP contra `10.0.2.2` funcionan; 0 unidades
+systemd fallidas; el único `errno` observado es `enosys` (467), benigno.
 
 ## Límites, deuda y próximos pasos
 
@@ -239,17 +248,30 @@ Límites actuales:
 - netlink implementa `KOBJECT_UEVENT` (cola acotada, grupos 1 kernel y 2 udev,
   envío usuario-usuario unicast/multicast, payloads crudos y metadatos de
   origen/credenciales en `recv_message`, `set_membership`/`groups_mask` para
-  `NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/`LIST_MEMBERSHIPS`) y `ROUTE`
-  comparte bind/cola/entrega y añade inventario/provider, loopback por defecto,
-  peticiones GET/NEW/SET/DEL con ACK/errores y broadcast hotplug por API; no
-  modela rutas (`GETROUTE` vacío), ni `NETLINK_PKTINFO`, ni hay aún provider
-  conectado en `kernel`.
+  `NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/`LIST_MEMBERSHIPS`), `ROUTE` de
+  laboratorio (inventario/provider de enlaces, direcciones, rutas y vecinos,
+  loopback en ifindex 1 y Ethernet en ifindex 2, GETLINK/GETADDR/GETROUTE/
+  GETNEIGH con filtros y ACK/DONE, mutaciones NEW/SET de enlace y NEW/DEL de
+  dirección/ruta/vecino con multicast a los grupos rtnetlink, tolerancia a
+  padding de ceros final y último frame no alineado como Linux, ACK con
+  `nlmsg_pid` del emisor cuando el primer header llega a 0, `RouteLink::ethernet` con
+  `kind` vacío que no emite `IFLA_INFO_KIND`) y `GENERIC` mínimo (solo
+  controlador, sin familias); `SOL_NETLINK` cubre las opciones booleanas y
+  `NETLINK_PKTINFO`. El kernel conecta su provider en
+  `kernel/src/net/route.rs` (inventario `lo` + interfaz activa, rutas derivadas
+  de la configuración de arranque y vecinos ARP, sin FIB mutable) y el hotplug
+  multicast al publicar la pila. Las mutaciones de la interfaz activa siguen
+  devolviendo `EOPNOTSUPP` con el provider real.
 - `AF_UNIX` transporta derechos `SCM_RIGHTS` como handles opacos en el mensaje
   (el kernel los duplica/instala y libera al descartar o truncar); los streams
   adjuntan derechos al primer byte y guardan credenciales de peer solo si el
   wrapper las conoce. `SOCK_SEQPACKET` conserva límites de mensaje con colas
   acotadas por conexión/dirección (128 mensajes/64 KiB, mensaje máximo 64 KiB)
   y trunca al buffer del receptor sin perder los mensajes siguientes.
+- Límites observados en la validación integrada: `ping` falla porque faltan
+  sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` en el kernel; el DNS externo no es
+  verificable en el entorno de pruebas; LUKS y btrfs quedan fuera del MVP; el
+  taint `old-kernel` aparece porque `uname` informa 0.1.0.
 
 Deuda y próximos pasos coherentes con F3.3:
 
@@ -260,10 +282,17 @@ Deuda y próximos pasos coherentes con F3.3:
 3. Checksum UDP de salida y reensamblado de fragmentos IPv4.
 4. Aplicación de DHCP/DNS al arranque, temporizadores de descubrimiento y
    renovación, e interfaz múltiple con rutas.
-5. netlink: conectar el provider y el hotplug de `ROUTE` en `kernel`,
-   modelar rutas reales, `NETLINK_PKTINFO`, uevent escribible de otros
-   subsistemas y fuzzing de los payloads.
+5. netlink: el provider de `ROUTE` y el inventario/hotplug al arranque ya están
+   conectados en `kernel`, con rutas/vecinos, `SOL_NETLINK` booleano,
+   `NETLINK_PKTINFO` y `GENERIC` mínimo; faltan FIB mutable, hotplug dinámico
+   de otros subsistemas, uevent escribible general y fuzzing de los payloads.
 6. Fuzzing de los parsers ARP/IPv4/TCP/DHCP y del demultiplexado de la pila.
+
+Pendientes obligatorios del propietario:
+
+1. Identidad del kernel Kavrion sin romper la ABI Linux.
+2. Reducir el tiempo de arranque.
+3. Garantizar la instalación completa de `xinstall`.
 
 Para `xpm`/`xpkg`, la descarga por HTTP/TLS y la verificación de firmas siguen
 siendo trabajo de userland sobre esta pila.
