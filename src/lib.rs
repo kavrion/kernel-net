@@ -17,11 +17,12 @@
 //! - a pure DHCP client codec and state machine ([`dhcp`]);
 //! - `AF_UNIX` socket pairs, pathname/abstract names, stream listeners and
 //!   datagram delivery ([`unix`]);
-//! - `AF_NETLINK` socket state for `NETLINK_ROUTE`/`NETLINK_KOBJECT_UEVENT`:
-//!   bind bookkeeping, bounded per-socket queues, multicast delivery, route
-//!   request handling (GETLINK/GETADDR/GETROUTE plus link/address mutations),
-//!   a pluggable route inventory with default loopback and hotplug broadcasts
-//!   ([`netlink`]).
+//! - `AF_NETLINK` socket state for `NETLINK_ROUTE`/`NETLINK_KOBJECT_UEVENT`
+//!   and a minimal `NETLINK_GENERIC` controller: bind bookkeeping, bounded
+//!   per-socket queues, `SOL_NETLINK` options, multicast delivery, route
+//!   request handling (GETLINK/GETADDR/GETROUTE/GETNEIGH and link/address/
+//!   route/neighbor mutations), a pluggable inventory with default loopback
+//!   routes and hotplug broadcasts ([`netlink`]).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
@@ -53,8 +54,9 @@ pub use ipv4::{IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, Ipv4Header};
 pub use loopback::LoopbackDevice;
 pub use netdev::{NetDevice, NetdevFlags};
 pub use netlink::{
-    NetlinkProtocol, NetlinkSocketType, NlMsgFlags, NlMsgHeader, RouteAddr, RouteIp, RouteLink,
-    RouteProvider, RouteSnapshot, broadcast_route_addr, broadcast_route_link, clear_route_provider,
+    NetlinkProtocol, NetlinkSocketType, NlMsgFlags, NlMsgHeader, RouteAddr, RouteEntry, RouteIp,
+    RouteLink, RouteNeighbor, RouteProvider, RouteSnapshot, broadcast_route_addr,
+    broadcast_route_entry, broadcast_route_link, broadcast_route_neighbor, clear_route_provider,
     route_snapshot, set_route_provider,
 };
 pub use socket::{AddressFamily, Socket, SocketAddr, SocketTable, SocketType};

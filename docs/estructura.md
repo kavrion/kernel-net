@@ -34,16 +34,26 @@ kernel-net/
 │   │   └── seqpacket.rs  # canal SOCK_SEQPACKET de mensajes acotado y sus tests
 │   ├── netlink.rs        # cabeceras, flags, atributos, sockaddr_nl, constantes y reexports
 │   └── netlink/
-│       ├── socket.rs     # cola, registro, envío/recepción, multicast de grupos y uevent
+│       ├── socket.rs     # registro, bind, envío/recepción, multicast, opciones y uevent
+│       ├── queue.rs      # cola acotada de datagramas con peek y metadatos
+│       ├── options.rs    # opciones booleanas SOL_NETLINK compartidas
+│       ├── generic.rs    # controlador NETLINK_GENERIC mínimo
 │       ├── tests.rs      # tests de cabeceras, cola, bind, unicast/multicast y uevent
-│       └── route/        # rtnetlink: constants/wire, inventory/provider, request y tests
-│           ├── wire.rs   # cabeceras ifinfomsg/ifaddrmsg, atributos y codificación
-│           ├── inventory.rs # RouteSnapshot/RouteProvider, loopback por defecto y hotplug
-│           ├── request.rs   # validación nlmsghdr y despacho GET/NEW/SET/DEL
-│           ├── tests.rs     # tests de constantes, loopback, GETLINK/GETADDR y validación
+│       ├── socket_tests.rs  # tests de opciones y peek sin consumir
+│       ├── generic_tests.rs # tests del controlador genérico
+│       └── route/        # rtnetlink: wire, modelos, provider, peticiones y tests
+│           ├── wire.rs       # ifinfomsg/ifaddrmsg, atributos y codificación
+│           ├── route_wire.rs # rtmsg/ndmsg, RTA/NDA/RTPROT/RTN/NUD y codificación
+│           ├── entries.rs    # RouteEntry y RouteNeighbor
+│           ├── inventory.rs  # modelos, RouteProvider, snapshot y broadcasts
+│           ├── apply.rs      # estado global, provider y mutaciones con broadcast
+│           ├── request.rs    # validación nlmsghdr, GETLINK/GETADDR y ACK/DONE
+│           ├── route_request.rs # GET/NEW/DEL de rutas y vecinos
+│           ├── tests.rs      # tests de constantes, loopback y validación
 │           ├── link_tests.rs     # tests de RTM_NEWLINK/SETLINK y NEWADDR/DELADDR
 │           ├── provider_tests.rs # tests del provider mutable y de solo lectura
-│           └── hotplug_tests.rs  # tests de multicast RTNLGRP_* y membresía
+│           ├── hotplug_tests.rs  # tests de multicast RTNLGRP_* y membresía
+│           └── route_tests.rs    # tests de rutas, vecinos y multicast de mutación
 ├── tests/
 │   ├── support/
 │   │   └── mod.rs        # NetDevice fake y helpers de frames
@@ -95,16 +105,26 @@ helpers propios y no necesita red.
 | `src/unix.rs` | `AF_UNIX` stream/datagram/seqpacket: registro global `Weak` de pathname/abstract, canales y colas acotadas, `listen`/`accept` para stream y seqpacket, `send_to` con origen, `Ucred`/derechos opacos por mensaje (`*_with_creds_rights`), metadatos de recepción (`recv_with_metadata`) y `peer_creds`. `decode_addr` acepta pathname con NUL o sin él (usa todo `sun_path[..len]`). |
 | `src/unix/addr_tests.rs` | Tests host de `decode_addr`: pathname sin NUL, NUL embebido y límite de `sun_path`, más `bind`/`connect` pathname sin NUL en stream y datagram (el rechazo de UTF-8 inválido sigue en `unix::tests`). |
 | `src/unix/seqpacket.rs` | Canal `SOCK_SEQPACKET`: colas de mensajes por dirección (128 mensajes/64 KiB), límite de mensaje, truncado, backpressure, `shutdown`/cierre, readiness y tests unitarios del canal y de la API `UnixSocket`. |
-| `src/netlink.rs` | Cabeceras, flags, atributos y `sockaddr_nl` netlink; constantes de grupos `KOBJECT_UEVENT`, tipos `RTM_*`, flags y reexports del socket y de `route`. Sin lógica de cola. |
-| `src/netlink/socket.rs` | `NetlinkSocket`: cola acotada de datagramas con metadatos de origen/grupo/credenciales, registro global de sockets ligados por `Weak` y `(protocolo, pid)`, autobind, `EADDRINUSE`, envío usuario-usuario unicast/multicast, despacho de peticiones `NETLINK_ROUTE` al kernel, `broadcast_uevent` solo al grupo 1, `broadcast_route_message` por grupo rtnetlink y `recv_message`/`recv`/`peek_len`, `set_membership`/`groups_mask`. |
+| `src/netlink.rs` | Cabeceras, flags, atributos y `sockaddr_nl` netlink; constantes de protocolos (`ROUTE`, `KOBJECT_UEVENT`, `GENERIC`), grupos `KOBJECT_UEVENT`, opciones `SOL_NETLINK`, tipos `RTM_*`, flags de generic netlink y reexports del socket, cola, opciones y `route`. Sin lógica de cola. |
+| `src/netlink/socket.rs` | `NetlinkSocket`: registro global de sockets ligados por `Weak` y `(protocolo, pid)`, autobind, `EADDRINUSE`, envío usuario-usuario unicast/multicast, despacho de peticiones `NETLINK_ROUTE`/`NETLINK_GENERIC`, `broadcast_uevent` solo al grupo 1, `broadcast_route_message` por grupo rtnetlink, `recv_message`/`peek_message`/`recv`/`peek_len`, `set_membership`/`groups_mask` y opciones `SOL_NETLINK`. |
+| `src/netlink/queue.rs` | Cola acotada (`MAX_QUEUED_MESSAGES`/`MAX_QUEUED_BYTES`) de `Datagram` con metadatos de origen/grupo/credenciales, `push`/`pop`/`peek` y contador de overflow. |
+| `src/netlink/options.rs` | `NetlinkOptions`: almacenamiento y validación de `PKTINFO`, `BROADCAST_ERROR`, `NO_ENOBUFS`, `LISTEN_ALL_NSID`, `CAP_ACK`, `EXT_ACK` y `GET_STRICT_CHK`. |
+| `src/netlink/generic.rs` | `NETLINK_GENERIC` mínimo: dump del controlador con `NLMSG_DONE`, `ENOENT` en `GETFAMILY` y `EOPNOTSUPP` para el resto. |
 | `src/netlink/tests.rs` | Tests de host de grupos 1/2/3, bind duplicado, unicast, multicast, colas llenas, cierre, credenciales de origen, `peek_len` y formato de payloads. |
-| `src/netlink/route/wire.rs` | Constantes rtnetlink (`RTM_*`, `IFLA_*`, `IFA_*`, `IFF_*`, `IF_OPER_*`, `RT_SCOPE_*`, `RTNLGRP_*`), structs `IfInfoMsg`/`IfAddrMsg`, parseo de atributos y encoders de enlaces, direcciones, ACK, error y DONE. |
-| `src/netlink/route/inventory.rs` | `RouteLink`, `RouteAddr`, `RouteIp`, `RouteSnapshot`, trait `RouteProvider`, inventario global con loopback por defecto (`lo`, ifindex 1, MTU 65536, `127.0.0.1/8` y `::1/128`), mutaciones y `broadcast_route_link`/`broadcast_route_addr`. |
-| `src/netlink/route/request.rs` | Validación de `nlmsghdr` y alineación por datagrama, despacho de `RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE`, `RTM_NEWLINK`, `RTM_SETLINK`, `RTM_NEWADDR` y `RTM_DELADDR`, respuestas `NLMSG_ERROR`/`NLMSG_DONE` y ACKs con `seq`/`pid` eco. |
-| `src/netlink/route/tests.rs` | Tests de constantes/layout, inventario loopback, GETLINK/GETADDR dump y consulta única, GETROUTE, atributos estándar y validación multi-mensaje. |
+| `src/netlink/socket_tests.rs` | Tests de opciones booleanas `SOL_NETLINK` y `peek_message` sin consumir. |
+| `src/netlink/generic_tests.rs` | Tests del socket genérico, dump del controlador y errores honestos. |
+| `src/netlink/route/wire.rs` | Constantes `IFLA_*`/`IFA_*`/`IFF_*`/`IF_OPER_*`/`RT_SCOPE_*`/`RTNLGRP_*`, structs `IfInfoMsg`/`IfAddrMsg`, parseo de atributos y encoders de enlaces, direcciones, ACK, error y DONE. |
+| `src/netlink/route/route_wire.rs` | `RtMsg`/`NdMsg`, constantes `RTA_*`/`NDA_*`/`NUD_*`/`RTN_*`/`RTPROT_*`/`RT_TABLE_*`/`RTM_F_*` y encoders de rutas y vecinos. |
+| `src/netlink/route/entries.rs` | `RouteEntry` (familia, destino, prefijo, tabla, protocolo, gateway, interfaz, prioridad) y `RouteNeighbor` (familia, interfaz, estado, destino, MAC). |
+| `src/netlink/route/inventory.rs` | `RouteLink`, `RouteAddr`, `RouteIp`, `RouteSnapshot`, trait `RouteProvider`, loopback por defecto (`lo`, `127.0.0.1/8`, `::1/128`, rutas de loopback) y funciones `broadcast_route_*`. |
+| `src/netlink/route/apply.rs` | Estado global con provider opcional, overlay de loopback y aplicación de mutaciones de enlace/dirección/ruta/vecino con broadcast. |
+| `src/netlink/route/request.rs` | Validación de `nlmsghdr` y alineación por datagrama, despacho de `GETLINK`/`GETADDR`/`NEWLINK`/`SETLINK`/`NEWADDR`/`DELADDR` y ACK/DONE; delega rutas y vecinos. |
+| `src/netlink/route/route_request.rs` | `GETROUTE`/`NEWROUTE`/`DELROUTE` y `GETNEIGH`/`NEWNEIGH`/`DELNEIGH`, validación de atributos, filtros de dump y errores (`ENODEV`/`EINVAL`/`EEXIST`/`ESRCH`/`ENOENT`/`EOPNOTSUPP`). |
+| `src/netlink/route/tests.rs` | Tests de constantes/layout, inventario loopback con rutas, GETLINK/GETADDR dump y consulta única, GETROUTE, atributos estándar y validación multi-mensaje. |
 | `src/netlink/route/link_tests.rs` | Tests de `RTM_NEWLINK`/`RTM_SETLINK` sobre `lo`, ifindex desconocido, flags no soportados y `RTM_NEWADDR`/`RTM_DELADDR` sobre el inventario por defecto. |
 | `src/netlink/route/provider_tests.rs` | Tests de `RouteProvider` de solo lectura (`EOPNOTSUPP`) y mutable (flags, alta/baja de direcciones). |
 | `src/netlink/route/hotplug_tests.rs` | Tests de multicast `RTNLGRP_LINK`/`RTNLGRP_IPV4_IFADDR`/`RTNLGRP_IPV6_IFADDR`, metadatos de origen y `set_membership`. |
+| `src/netlink/route/route_tests.rs` | Tests de dumps/filtros/lookup de rutas, mutaciones NEW/DEL de rutas y vecinos, errores y multicast `RTNLGRP_IPV4_ROUTE`/`RTNLGRP_IPV6_ROUTE`/`RTNLGRP_NEIGH`/`RTNLGRP_LINK`/`RTNLGRP_*_IFADDR`. |
 | `tests/support/mod.rs` | `NetDevice` fake con cola de envío/recepción y constructores de frames |
 | `tests/stack.rs` | Integración de ARP, ICMP, UDP y API pública de `NetStack` |
 | `tests/stack_ipv4.rs` | Integración de IPv4, checksums, gateway y broadcast |
@@ -197,16 +217,18 @@ descriptor. `stack` es la única pieza que conoce todos los protocolos y el
 
 ### Una familia netlink
 
-`netlink.rs` mantiene las cabeceras, `sockaddr_nl` y las constantes de grupo;
-`netlink/socket.rs` concentra el estado del socket, la cola acotada, el registro
-global de puertos ligados (con `Drop` y poda de `Weak`) y el despacho
-unicast/multicast. `KOBJECT_UEVENT` y `ROUTE` comparten ese motor; `ROUTE`
-añade `netlink/route.rs` con submódulos `route/{wire,inventory,request,tests}.rs`.
-El inventario por defecto y `set_route_provider`/`clear_route_provider` viven en
-`inventory.rs`; el `kernel` instala su provider y llama a
-`broadcast_route_link`/`broadcast_route_addr` en hotplug. Si crece uevent,
-separa `netlink/uevent.rs` manteniendo `netlink.rs` como módulo raíz que declara
-y reexporta.
+`netlink.rs` mantiene las cabeceras, `sockaddr_nl` y las constantes;
+`netlink/socket.rs` concentra el registro global de puertos ligados (con `Drop`
+y poda de `Weak`), bind y el despacho unicast/multicast; `queue.rs` y
+`options.rs` aislan la cola acotada y las opciones booleanas. `KOBJECT_UEVENT`,
+`ROUTE` y `GENERIC` comparten ese motor; `ROUTE` añade
+`netlink/route.rs` con submódulos `route/{wire,route_wire,entries,inventory,
+apply,request,route_request,tests}.rs`. Los modelos y el trait `RouteProvider`
+viven en `inventory.rs`, las mutaciones y el estado global en `apply.rs`, y las
+peticiones de rutas/vecinos en `route_request.rs`; el `kernel` instala su
+provider y llama a `broadcast_route_*` en hotplug. Si crece uevent, separa
+`netlink/uevent.rs` manteniendo `netlink.rs` como módulo raíz que declara y
+reexporta.
 - Mantén el parseo de cabeceras/atributos en el módulo común y las familias en
   submódulos.
 - El único estado global es el registro de sockets ligados; toda alta tiene su
@@ -219,12 +241,13 @@ y reexporta.
 
 ## Dónde van los tests
 
-- **Unitarios**: en cada archivo, `#[cfg(test)] mod tests` (118 tests; 28 en
-  `netlink/tests.rs`, 15 en `netlink/route/*_tests.rs`, 20 en `unix.rs`,
-  2 en `unix/addr_tests.rs` y 9 en `unix/seqpacket.rs`).
+- **Unitarios**: en cada archivo, `#[cfg(test)] mod tests` (125 tests; 28 en
+  `netlink/tests.rs`, 2 en `netlink/socket_tests.rs`, 2 en
+  `netlink/generic_tests.rs`, 18 en `netlink/route/*_tests.rs`, 20 en
+  `unix.rs`, 2 en `unix/addr_tests.rs` y 9 en `unix/seqpacket.rs`).
 - **Integración de la pila**: en `tests/` (`stack.rs`, `stack_ipv4.rs`,
   `tcp_stack.rs`, `tcp_server.rs`) con `tests/support/mod.rs` como `NetDevice`
-  fake, más `tests/dhcp.rs` sin red (57 tests; 175 en total). No requieren red
+  fake, más `tests/dhcp.rs` sin red (57 tests; 182 en total). No requieren red
   real.
 - **Fuzzing de parsers**: en la infraestructura de tests del workspace, no como
   código de producción en `src/`.
@@ -250,11 +273,13 @@ y reexporta.
   responsabilidad (`stack/`, `udp/`, `tcp/`, `netlink/`) con `mod.rs` que solo
   declare y reexporte.
 - `stack.rs` ronda 530 líneas, `stack/tcp.rs` 591, `dhcp.rs` 574,
-  `stack/tcp/server.rs` 340, `netlink/socket.rs` 577, `netlink.rs` 338,
-  `netlink/route/wire.rs` 430, `netlink/route/inventory.rs` 389,
-  `netlink/route/request.rs` 307, `netlink/route/tests.rs` 531 y
-  `netlink/tests.rs` 538; todos quedan por debajo del límite blando. Si crece
-  TCP, el siguiente corte natural es `stack/tcp/{state,segment}.rs`.
+  `stack/tcp/server.rs` 340, `netlink/socket.rs` 539, `netlink.rs` 397,
+  `netlink/route/request.rs` 315, `netlink/route/route_request.rs` 323,
+  `netlink/route/route_wire.rs` 288, `netlink/route/apply.rs` 348,
+  `netlink/route/inventory.rs` 337, `netlink/route/tests.rs` 545,
+  `netlink/route/route_tests.rs` 577 y `netlink/tests.rs` 538; todos quedan
+  por debajo del límite blando. Si crece TCP, el siguiente corte natural es
+  `stack/tcp/{state,segment}.rs`.
 - `#[repr(C)]` para cabeceras ABI; tests de `size_of`/`offset_of` cuando
   aplique.
 - Big-endian en los campos de red; netlink es little-endian.

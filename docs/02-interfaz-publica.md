@@ -56,16 +56,22 @@ Detalle canónico: [`tecnica/01-arquitectura-formatos.md`](tecnica/01-arquitectu
   por conexión y dirección (128 mensajes/64 KiB, máximo 64 KiB por mensaje),
   trunca al buffer del receptor y guarda `Ucred`/derechos por mensaje.
 - `netlink`: `NlMsgHeader`, `NlMsgFlags`, `NetlinkMessage`, `NlAttrHeader`,
-  `NetlinkProtocol`, `NetlinkSocketType`, `NetlinkSocket`,
-  `NetlinkReceived`, `broadcast_uevent`, `encode_sockaddr_nl`/
+  `NetlinkProtocol` (`Route`, `KobjectUevent`, `Generic`), `NetlinkSocketType`,
+  `NetlinkSocket`, `NetlinkOptions`, `NetlinkReceived` (incluye
+  `datagram_len`), `broadcast_uevent`, `encode_sockaddr_nl`/
   `decode_sockaddr_nl`, `SOCKADDR_NL_LEN`, `MAX_QUEUED_MESSAGES`,
   `MAX_QUEUED_BYTES`, `KOBJECT_UEVENT_KERNEL_GROUP`,
-  `KOBJECT_UEVENT_UDEV_GROUP` y `KOBJECT_UEVENT_GROUPS`. `NetlinkSocket`
-  expone `bind`, `local_addr`, `send_message`, `push_event`,
-  `recv_message`/`recv`, `peek_len`, `set_membership`, `groups_mask`,
-  `readable`, `writable`, `overflow_count` y `queued_messages`. Para
-  `NETLINK_ROUTE`: `IfInfoMsg`, `IfAddrMsg`, `RouteLink`, `RouteAddr`,
-  `RouteIp`, `RouteSnapshot`, `RouteProvider`, `set_route_provider`,
-  `clear_route_provider`, `route_snapshot`, `broadcast_route_link`,
-  `broadcast_route_addr` y constantes `RTM_*`, `IFLA_*`, `IFA_*`, `IFF_*`,
-  `IF_OPER_*`, `RT_SCOPE_*`, `RTNLGRP_*`, `AF_*`, `ARPHRD_*`.
+  `KOBJECT_UEVENT_UDEV_GROUP`, `KOBJECT_UEVENT_GROUPS` y constantes
+  `SOL_NETLINK` (`NETLINK_ADD_MEMBERSHIP`, `DROP_MEMBERSHIP`, `PKTINFO`,
+  `BROADCAST_ERROR`, `NO_ENOBUFS`, `LISTEN_ALL_NSID`, `LIST_MEMBERSHIPS`,
+  `CAP_ACK`, `EXT_ACK`, `GET_STRICT_CHK`). `NetlinkSocket` expone `bind`,
+  `local_addr`, `send_message`, `push_event`, `recv_message`/`peek_message`/
+  `recv`, `peek_len`, `set_membership`, `groups_mask`, `set_option_flag`/
+  `option_flag`, `pktinfo`, `readable`, `writable`, `overflow_count` y
+  `queued_messages`. Para `NETLINK_ROUTE`: `IfInfoMsg`, `IfAddrMsg`, `RtMsg`,
+  `NdMsg`, `RouteLink`, `RouteAddr`, `RouteEntry`, `RouteNeighbor`, `RouteIp`,
+  `RouteSnapshot`, `RouteProvider`, `set_route_provider`, `clear_route_provider`,
+  `route_snapshot`, `broadcast_route_link`, `broadcast_route_addr`,
+  `broadcast_route_entry`, `broadcast_route_neighbor` y constantes `RTM_*`,
+  `RTA_*`, `NDA_*`, `NUD_*`, `RTN_*`, `RTPROT_*`, `RT_TABLE_*`, `IFLA_*`,
+  `IFA_*`, `IFF_*`, `IF_OPER_*`, `RT_SCOPE_*`, `RTNLGRP_*`, `AF_*`, `ARPHRD_*`.

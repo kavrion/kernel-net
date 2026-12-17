@@ -12,7 +12,6 @@
 //! and byte count; overflow drops the newest datagram and increments the
 //! socket counter. Sends never block.
 
-use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -22,26 +21,16 @@ use kernel_abi::structs::Ucred;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
+use super::queue::{Datagram, Queue};
 use super::{
-    KOBJECT_UEVENT_GROUPS, KOBJECT_UEVENT_KERNEL_GROUP, NetlinkProtocol, NetlinkSocketType,
+    KOBJECT_UEVENT_GROUPS, KOBJECT_UEVENT_KERNEL_GROUP, NetlinkOptions, NetlinkProtocol,
+    NetlinkSocketType,
 };
 
 /// Datagrams kept per socket before new events are counted as overflow.
 pub const MAX_QUEUED_MESSAGES: usize = 64;
 /// Payload bytes kept per socket before new events are counted as overflow.
 pub const MAX_QUEUED_BYTES: usize = 64 * 1024;
-
-/// One queued netlink datagram with its delivery metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Datagram {
-    payload: Vec<u8>,
-    /// Netlink port id of the sender (zero for kernel events).
-    source_pid: u32,
-    /// Destination group mask reported as `nl_groups` to the receiver.
-    source_groups: u32,
-    /// Process credentials attached as `SCM_CREDENTIALS`.
-    creds: Ucred,
-}
 
 /// Datagram returned by [`NetlinkSocket::recv_message`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,58 +45,8 @@ pub struct NetlinkReceived {
     pub source_groups: u32,
     /// Sender credentials (kernel events use pid/uid/gid zero).
     pub creds: Ucred,
-}
-
-/// Per-socket event queue shared by duplicated descriptors.
-#[derive(Debug, Default)]
-struct Queue {
-    messages: VecDeque<Datagram>,
-    bytes: usize,
-    overflow: u64,
-}
-
-impl Queue {
-    /// Append one datagram, dropping it when either bound would be exceeded.
-    fn push(&mut self, datagram: Datagram) -> bool {
-        let length = datagram.payload.len();
-        if length == 0 {
-            return false;
-        }
-        if self.messages.len() >= MAX_QUEUED_MESSAGES
-            || self.bytes.saturating_add(length) > MAX_QUEUED_BYTES
-        {
-            self.overflow = self.overflow.saturating_add(1);
-            return false;
-        }
-        self.bytes += length;
-        self.messages.push_back(datagram);
-        true
-    }
-
-    /// Pop one datagram and copy up to `buf.len()` bytes (truncating it).
-    fn pop(&mut self, buf: &mut [u8]) -> Option<NetlinkReceived> {
-        let datagram = self.messages.pop_front()?;
-        let original_len = datagram.payload.len();
-        self.bytes = self.bytes.saturating_sub(original_len);
-        let copied = original_len.min(buf.len());
-        buf[..copied].copy_from_slice(&datagram.payload[..copied]);
-        Some(NetlinkReceived {
-            len: copied,
-            truncated: original_len > copied,
-            source_pid: datagram.source_pid,
-            source_groups: datagram.source_groups,
-            creds: datagram.creds,
-        })
-    }
-
-    /// Length of the oldest datagram without removing it.
-    fn peek_len(&self) -> Option<usize> {
-        self.messages.front().map(|datagram| datagram.payload.len())
-    }
-
-    fn is_empty(&self) -> bool {
-        self.messages.is_empty()
-    }
+    /// Full length of the queued datagram before truncation to the buffer.
+    pub datagram_len: usize,
 }
 
 /// Bind and queue state shared by every duplicate of a netlink descriptor.
@@ -119,6 +58,7 @@ struct State {
     /// preserves it.
     memberships: u32,
     nonblock: bool,
+    options: NetlinkOptions,
     queue: Queue,
 }
 
@@ -448,10 +388,24 @@ impl NetlinkSocket {
         }
         let sender_pid = self.ensure_bound()?;
         if pid == 0 && groups == 0 {
-            if self.shared.protocol == NetlinkProtocol::Route {
-                return super::route::handle_request(self, payload);
-            }
-            return Ok(payload.len());
+            let patched = if matches!(
+                self.shared.protocol,
+                NetlinkProtocol::Route | NetlinkProtocol::Generic
+            ) && payload.len() >= 16
+                && payload[12..16] == [0, 0, 0, 0]
+            {
+                let mut copy = payload.to_vec();
+                copy[12..16].copy_from_slice(&sender_pid.to_le_bytes());
+                Some(copy)
+            } else {
+                None
+            };
+            let request = patched.as_deref().unwrap_or(payload);
+            return match self.shared.protocol {
+                NetlinkProtocol::Route => super::route::handle_request(self, request),
+                NetlinkProtocol::Generic => super::generic::handle_request(self, request),
+                NetlinkProtocol::KobjectUevent => Ok(payload.len()),
+            };
         }
         if groups != 0 {
             let targets = snapshot_registry(Some(self.shared.protocol));
@@ -523,6 +477,31 @@ impl NetlinkSocket {
             creds: Ucred::default(),
         };
         self.shared.state.lock().queue.push(datagram)
+    }
+
+    /// Store one supported boolean `SOL_NETLINK` option.
+    pub fn set_option_flag(&self, optname: u32, value: bool) -> KernelResult<()> {
+        self.shared.state.lock().options.set(optname, value)
+    }
+
+    /// Read one supported boolean `SOL_NETLINK` option.
+    pub fn option_flag(&self, optname: u32) -> KernelResult<bool> {
+        self.shared.state.lock().options.get(optname)
+    }
+
+    /// Whether `NETLINK_PKTINFO` delivery is enabled.
+    pub fn pktinfo(&self) -> bool {
+        self.shared.state.lock().options.pktinfo
+    }
+
+    /// Copy the next datagram without consuming it.
+    pub fn peek_message(&self, buf: &mut [u8]) -> KernelResult<NetlinkReceived> {
+        self.shared
+            .state
+            .lock()
+            .queue
+            .peek(buf)
+            .ok_or(KernelError::WouldBlock)
     }
 
     /// Pop one datagram, copying up to `buf.len()` bytes and returning source

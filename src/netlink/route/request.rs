@@ -7,17 +7,20 @@ use kernel_abi::Errno;
 use kernel_core::{KernelError, KernelResult};
 
 use crate::netlink::{
-    AF_UNSPEC, NLMSG_NOOP, NetlinkMessage, NlMsgFlags, RTM_DELADDR, RTM_GETADDR, RTM_GETLINK,
-    RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_SETLINK, align,
+    NLMSG_NOOP, NetlinkMessage, NlMsgFlags, RTM_DELADDR, RTM_DELNEIGH, RTM_DELROUTE, RTM_GETADDR,
+    RTM_GETLINK, RTM_GETNEIGH, RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWNEIGH, RTM_NEWROUTE,
+    RTM_SETLINK, align,
 };
 
-use super::inventory::{
-    DEFAULT_LOOPBACK_KIND, RouteAddr, RouteIp, apply_add_addr, apply_del_addr, apply_link_flags,
-    route_snapshot,
+use super::apply::{apply_add_addr, apply_del_addr, apply_link_flags, route_snapshot};
+use super::inventory::{DEFAULT_LOOPBACK_KIND, RouteAddr, RouteIp};
+use super::route_request::{
+    handle_del_neighbor, handle_del_route, handle_get_neighbor, handle_get_route,
+    handle_new_neighbor, handle_new_route,
 };
 use super::wire::{
-    AF_INET, AF_INET6, IFA_ADDRESS, IFA_BROADCAST, IFA_LABEL, IFA_LOCAL, IFF_LOOPBACK, IFF_RUNNING,
-    IFF_UP, IFLA_IFNAME, IfAddrMsg, IfInfoMsg, LOOPBACK_CHANGE_MASK, attr_payload,
+    AF_INET, AF_INET6, AF_UNSPEC, IFA_ADDRESS, IFA_BROADCAST, IFA_LABEL, IFA_LOCAL, IFF_LOOPBACK,
+    IFF_RUNNING, IFF_UP, IFLA_IFNAME, IfAddrMsg, IfInfoMsg, LOOPBACK_CHANGE_MASK, attr_payload,
     parse_attr_string, parse_attrs, parse_ipv4_attr, push_ack, push_addr_message, push_done,
     push_errno, push_link_message,
 };
@@ -31,16 +34,30 @@ pub(crate) fn dispatch(payload: &[u8]) -> KernelResult<Vec<u8>> {
     let mut offset = 0usize;
     while offset < payload.len() {
         let rest = &payload[offset..];
-        let message = NetlinkMessage::parse(rest)?;
+        // Linux stops parsing a datagram when the remaining bytes are not a
+        // valid message; iproute2 sends zero padding after some dump requests.
+        let message = match NetlinkMessage::parse(rest) {
+            Ok(message) => message,
+            Err(error) if offset == 0 => return Err(error),
+            Err(_) => break,
+        };
         let length = message.header.len as usize;
         let aligned = align(length);
-        if aligned > rest.len() {
-            return Err(KernelError::InvalidArgument);
-        }
         process_message(&message, &mut replies);
+        if aligned > rest.len() {
+            break;
+        }
         offset += aligned;
     }
     Ok(replies)
+}
+
+fn is_dump_request(msg_type: u16, flags: NlMsgFlags) -> bool {
+    flags.contains(NlMsgFlags::DUMP)
+        && matches!(
+            msg_type,
+            RTM_GETLINK | RTM_GETADDR | RTM_GETROUTE | RTM_GETNEIGH
+        )
 }
 
 fn process_message(message: &NetlinkMessage<'_>, replies: &mut Vec<u8>) {
@@ -52,16 +69,21 @@ fn process_message(message: &NetlinkMessage<'_>, replies: &mut Vec<u8>) {
         RTM_GETLINK => handle_get_link(message, flags, replies),
         RTM_GETADDR => handle_get_addr(message, flags, replies),
         RTM_GETROUTE => handle_get_route(message, flags, replies),
+        RTM_GETNEIGH => handle_get_neighbor(message, flags, replies),
         RTM_NEWLINK | RTM_SETLINK => handle_set_link(message),
         RTM_NEWADDR => handle_new_addr(message),
         RTM_DELADDR => handle_del_addr(message),
+        RTM_NEWROUTE => handle_new_route(message, flags),
+        RTM_DELROUTE => handle_del_route(message),
+        RTM_NEWNEIGH => handle_new_neighbor(message),
+        RTM_DELNEIGH => handle_del_neighbor(message),
         _ => Err(KernelError::Abi(Errno::EOPNOTSUPP)),
     };
     if let Err(error) = result {
         push_errno(replies, &message.header, error.as_errno());
         return;
     }
-    if flags.contains(NlMsgFlags::ACK) {
+    if flags.contains(NlMsgFlags::ACK) && !is_dump_request(message.header.msg_type, flags) {
         push_ack(replies, &message.header);
     }
 }
@@ -124,12 +146,23 @@ fn handle_get_addr(
     replies: &mut Vec<u8>,
 ) -> KernelResult<()> {
     if flags.contains(NlMsgFlags::DUMP) {
-        if !message.payload.is_empty() {
-            let _ = IfAddrMsg::parse(message.payload)?;
+        let filter = if message.payload.is_empty() {
+            None
+        } else {
+            let ifa = IfAddrMsg::parse(message.payload)?;
             let _ = parse_attrs(&message.payload[IfAddrMsg::LEN..])?;
-        }
+            Some(ifa)
+        };
         let snapshot = route_snapshot();
         for addr in &snapshot.addrs {
+            if let Some(ifa) = filter {
+                if ifa.family != AF_UNSPEC && addr.address.family() != ifa.family {
+                    continue;
+                }
+                if ifa.index != 0 && addr.ifindex != ifa.index {
+                    continue;
+                }
+            }
             let fallback = snapshot.link_name(addr.ifindex).unwrap_or_default();
             push_addr_message(
                 replies,
@@ -179,19 +212,6 @@ fn handle_get_addr(
         fallback,
     );
     Ok(())
-}
-
-fn handle_get_route(
-    message: &NetlinkMessage<'_>,
-    flags: NlMsgFlags,
-    replies: &mut Vec<u8>,
-) -> KernelResult<()> {
-    if flags.contains(NlMsgFlags::DUMP) {
-        push_done(replies, &message.header);
-        Ok(())
-    } else {
-        Err(KernelError::Abi(Errno::EOPNOTSUPP))
-    }
 }
 
 fn handle_set_link(message: &NetlinkMessage<'_>) -> KernelResult<()> {

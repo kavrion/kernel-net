@@ -8,7 +8,8 @@ use kernel_core::{KernelError, KernelResult};
 
 use crate::addr::{Ipv4Addr, MacAddr};
 use crate::netlink::{
-    NlMsgFlags, RTM_DELADDR, RTM_GETLINK, RTM_NEWADDR, RTM_NEWLINK, RTM_SETLINK, TEST_LOCK,
+    NLMSG_DONE, NlMsgFlags, RTM_DELADDR, RTM_GETLINK, RTM_NEWADDR, RTM_NEWLINK, RTM_SETLINK,
+    TEST_LOCK,
 };
 
 use super::tests::{
@@ -79,6 +80,8 @@ fn provider_snapshot_and_readonly_mutation_errors() {
                 MacAddr::new([0x02, 0, 0, 0, 0, 1])
             )],
             addrs: alloc::vec![RouteAddr::ipv4(2, Ipv4Addr::new(10, 0, 0, 2), 24)],
+            routes: alloc::vec::Vec::new(),
+            neighbors: alloc::vec::Vec::new(),
         },
     });
     let dynamic: Arc<dyn RouteProvider> = provider.clone();
@@ -103,9 +106,7 @@ fn provider_snapshot_and_readonly_mutation_errors() {
     let attrs = attrs_after(link_reply.payload, IfInfoMsg::LEN);
     assert_eq!(attr(&attrs, IFLA_IFNAME), Some(&b"eth0\0"[..]));
     assert_eq!(attr(&attrs, IFLA_ADDRESS), Some(&[0x02, 0, 0, 0, 0, 1][..]));
-    let linkinfo = attr(&attrs, IFLA_LINKINFO).unwrap();
-    let nested = attrs_after(linkinfo, 0);
-    assert_eq!(attr(&nested, IFLA_INFO_KIND), Some(&b"ether\0"[..]));
+    assert_eq!(attr(&attrs, IFLA_LINKINFO), None);
 
     let mut new_addr = ifaddr(AF_INET, 24, RT_SCOPE_UNIVERSE, 2);
     push_test_attr(&mut new_addr, IFA_LOCAL, &[10, 0, 0, 3]);
@@ -233,6 +234,8 @@ fn mutable_provider_receives_link_and_address_changes() {
             MacAddr::new([0x02, 0, 0, 0, 0, 1])
         )],
         addrs: alloc::vec::Vec::new(),
+        routes: alloc::vec::Vec::new(),
+        neighbors: alloc::vec::Vec::new(),
     };
     initial.links[0].flags = 0;
     let provider = Arc::new(MutableProvider {
@@ -295,4 +298,24 @@ fn mutable_provider_receives_link_and_address_changes() {
     assert_ack(&messages[0], 93, 2);
     assert!(provider.snapshot().addrs.is_empty());
     clear_route_provider();
+}
+
+#[test]
+fn dump_request_tolerates_zero_padding_after_the_last_message() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    clear_route_provider();
+    let socket = route_socket();
+    let bytes = request(
+        RTM_GETLINK,
+        NlMsgFlags::REQUEST | NlMsgFlags::DUMP,
+        91,
+        3,
+        &[],
+    );
+    let mut padded = bytes;
+    padded.resize(padded.len() + 24, 0);
+    let messages = send_and_drain(&socket, &padded);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(parse_message(&messages[0]).header.msg_type, RTM_NEWLINK);
+    assert_eq!(parse_message(&messages[1]).header.msg_type, NLMSG_DONE);
 }

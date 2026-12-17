@@ -51,23 +51,33 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
   `poll`/`epoll`/`NetRead` cuando una lectura drena capacidad de stream o
   seqpacket.
 - netlink: bind por protocolo/puerto con autobind, `EADDRINUSE`, grupos
-  `KOBJECT_UEVENT` 1 (kernel), 2 (udev) y combinación 3; cola acotada por socket
-  (64 mensajes/64 KiB) con `Datagram` que guarda origen, grupo y credenciales;
-  registro global `Weak` con poda; envío usuario-usuario unicast/multicast no
-  bloqueante; `broadcast_uevent`/snapshot solo al grupo 1; `recv_message`
-  devuelve metadatos y `peek_len` expone la sonda `MSG_PEEK|MSG_TRUNC`;
-  `set_membership`/`groups_mask` implementan
+  `KOBJECT_UEVENT` 1 (kernel), 2 (udev) y combinación 3; `NETLINK_GENERIC`
+  acepta sockets, bind y membresías; cola acotada por socket (64 mensajes/64
+  KiB) con `Datagram` que guarda origen, grupo y credenciales; registro global
+  `Weak` con poda; envío usuario-usuario unicast/multicast no bloqueante;
+  `broadcast_uevent`/snapshot solo al grupo 1; `recv_message`/`peek_message`
+  devuelven metadatos y `datagram_len`, y `peek_len` expone la sonda
+  `MSG_PEEK|MSG_TRUNC`; `set_membership`/`groups_mask` implementan
   `NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/`LIST_MEMBERSHIPS` (la membresía
   pre-bind se conserva en autobind y el bind explícito la sustituye).
-  `KOBJECT_UEVENT` entrega payloads crudos. `ROUTE` usa el mismo motor y añade
-  inventario/provider (`RouteSnapshot`, `RouteProvider`, `set_route_provider`,
-  `clear_route_provider`, `route_snapshot`), loopback por defecto, despacho de
-  `RTM_GETLINK`/`GETADDR`/`GETROUTE`/`NEWLINK`/`SETLINK`/`NEWADDR`/`DELADDR`
-  con validación `nlmsghdr`, ACK/errores y hotplug multicast
-  (`broadcast_route_link`, `broadcast_route_addr`) a `RTNLGRP_LINK`,
-  `RTNLGRP_IPV4_IFADDR` y `RTNLGRP_IPV6_IFADDR`; no modela rutas ni
-  `NETLINK_PKTINFO`.
-- 175 tests de host: 118 unitarios por módulo (28 en `netlink/tests.rs`, 15 en
-  `netlink/route/`, 9 en `unix/seqpacket.rs` y 2 en `unix/addr_tests.rs`) y
-  57 de integración en `tests/` (`stack.rs`,
-  `stack_ipv4.rs`, `tcp_stack.rs`, `tcp_server.rs`, `dhcp.rs`).
+  `SOL_NETLINK` almacena además `PKTINFO`, `BROADCAST_ERROR`, `NO_ENOBUFS`,
+  `LISTEN_ALL_NSID`, `CAP_ACK`, `EXT_ACK` y `GET_STRICT_CHK`; con `PKTINFO`
+  `recvmsg` añade un cmsg `NETLINK_PKTINFO`. `KOBJECT_UEVENT` entrega payloads
+  crudos. `ROUTE` usa el mismo motor y añade inventario/provider
+  (`RouteSnapshot` con enlaces, direcciones, rutas y vecinos; `RouteProvider`,
+  `set_route_provider`, `clear_route_provider`, `route_snapshot`), loopback
+  por defecto (`lo`, `127.0.0.1/8`, `::1/128`, rutas de loopback y sin
+  vecinos), despacho de `RTM_GETLINK`/`GETADDR`/`GETROUTE`/`GETNEIGH` y
+  `RTM_NEWLINK`/`SETLINK`/`NEWADDR`/`DELADDR`/`NEWROUTE`/`DELROUTE`/
+  `NEWNEIGH`/`DELNEIGH`, dumps con `NLM_F_MULTI` + `NLMSG_DONE` (sin ACK
+  adicional), ACK/errores con `seq`/`pid` eco y multicast de mutaciones a
+  `RTNLGRP_LINK`, `RTNLGRP_IPV4_IFADDR`, `RTNLGRP_IPV6_IFADDR`,
+  `RTNLGRP_IPV4_ROUTE`, `RTNLGRP_IPV6_ROUTE` y `RTNLGRP_NEIGH`. `GENERIC`
+  responde al dump del controlador con `NLMSG_DONE` vacío, `ENOENT` al buscar
+  familias y `EOPNOTSUPP` a peticiones no soportadas. No hay tabla FIB mutable
+  en `kernel-net` ni ACK extendido con TLVs.
+- 182 tests de host: 125 unitarios por módulo (32 en `netlink/tests.rs`,
+  `socket_tests.rs` y `generic_tests.rs`, 18 en `netlink/route/`,
+  9 en `unix/seqpacket.rs` y 2 en `unix/addr_tests.rs`) y 57 de integración en
+  `tests/` (`stack.rs`, `stack_ipv4.rs`, `tcp_stack.rs`, `tcp_server.rs`,
+  `dhcp.rs`).

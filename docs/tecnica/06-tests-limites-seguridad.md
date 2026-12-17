@@ -19,13 +19,13 @@ Parte de la [documentación técnica](../tecnica.md) de kernel-net.
 | `socket` | 3 | alta/baja de descriptores, `EMFILE`, `EBADF` |
 | `netdev` | 1 | flags y valores Linux |
 | `loopback` | 5 | MTU, roundtrip, cola, down, límite |
-| `netlink` | 43 | longitudes/alineación/atributos, `sockaddr_nl`, bind 1/2/3 y duplicados, snapshot, unicast, multicast, colas llenas, cierre, metadatos, credenciales de origen, membresía y `peek_len`; rtnetlink: constantes/layout, loopback por defecto, GETLINK/GETADDR/GETROUTE, NEW/SETLINK, NEW/DELADDR, provider mutable/solo lectura, overlay loopback, atributos estándar, validación y hotplug multicast |
+| `netlink` | 50 | longitudes/alineación/atributos, `sockaddr_nl`, bind 1/2/3 y duplicados, snapshot, unicast, multicast, colas llenas, cierre, metadatos, credenciales de origen, membresía, `peek_len`, `peek_message`, opciones booleanas `SOL_NETLINK` y controlador `NETLINK_GENERIC`; rtnetlink: constantes/layout, loopback con rutas, GETLINK/GETADDR/GETROUTE/GETNEIGH con filtros y ACK/DONE, NEW/SETLINK, NEW/DELADDR, NEW/DELROUTE, NEW/DELNEIGH, provider mutable/solo lectura, overlay loopback, atributos estándar, validación y multicast de enlaces/direcciones/rutas/vecinos |
 | `tests/stack.rs` | 16 | ARP, ICMP, UDP, puertos, colas y acceso a la pila |
 | `tests/stack_ipv4.rs` | 7 | IPv4, checksum, broadcast/gateway y descarte |
 | `tests/tcp_stack.rs` | 11 | handshake, datos, MSS, FIN/RST, checksum y límites |
 | `tests/tcp_server.rs` | 12 | listen/accept, SYN_RECEIVED, datos, FIN/RST, backlog y handles |
 | `tests/dhcp.rs` | 11 | DISCOVER/OFFER/REQUEST/ACK/NAK, opciones, cotas y estados |
-| **Total** | **175** | 118 unitarios + 57 de integración |
+| **Total** | **182** | 125 unitarios + 57 de integración |
 
 Los unitarios viven en `#[cfg(test)] mod tests` dentro de cada módulo. La
 integración de la pila usa `tests/support/mod.rs` como `NetDevice` fake y no
@@ -49,13 +49,21 @@ helpers propios.
   v1).
 - netlink reproduce el inventario de dispositivos al bind del grupo 1 de
   `KOBJECT_UEVENT` desde `kernel`; `NETLINK_ROUTE` sirve un inventario
-  loopback/provider (`lo`, `127.0.0.1/8`, `::1/128`), peticiones
-  GET/NEW/SET/DEL y broadcast hotplug por API, pero no modela rutas
-  (`RTM_GETROUTE` vacío) ni `NETLINK_PKTINFO`; la cola descarta el mensaje
-  nuevo al llenarse y no hay filtros BPF reales (el kernel valida y acepta
-  `SO_ATTACH_FILTER` como no-op y el filtrado se hace en userspace).
-  `SOL_NETLINK` cubre
-  `NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/`LIST_MEMBERSHIPS`.
+  loopback/provider (`lo`, `127.0.0.1/8`, `::1/128`, rutas de loopback y
+  vecinos) con peticiones GET/NEW/SET/DEL para enlaces, direcciones, rutas y
+  vecinos, ACK/DONE y multicast de mutaciones; el provider real de `kernel`
+  deriva rutas de la configuración de arranque (subred y default) y vecinos de
+  la caché ARP, pero no aplica mutaciones de rutas/vecinos (`EOPNOTSUPP`).
+  `NETLINK_GENERIC` solo responde al dump del controlador y devuelve errores
+  honestos; no expone familias nl80211/ethtool/wireguard. Las rutas multipath,
+  `RTA_VIA`, `RTA_SRC`, el ACK extendido con TLVs y los rings RX/TX no están
+  implementados; la cola descarta el mensaje nuevo al llenarse y no hay
+  filtros BPF reales (el kernel valida y acepta `SO_ATTACH_FILTER` como no-op
+  y el filtrado se hace en userspace). `SOL_NETLINK` cubre
+  `NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/`LIST_MEMBERSHIPS` y las opciones
+  booleanas `PKTINFO`, `BROADCAST_ERROR`, `NO_ENOBUFS`, `LISTEN_ALL_NSID`,
+  `CAP_ACK`, `EXT_ACK` y `GET_STRICT_CHK`; una cola vacía devuelve `EAGAIN`
+  incluso en modo bloqueante (los clientes usan `poll`).
   `KOBJECT_UEVENT` está limitado a los grupos 1, 2 y 3; Linux expone más bits
   de grupo pero udev/systemd solo usan esos.
 - `AF_UNIX` en este crate no materializa inodos VFS para pathnames (el kernel

@@ -40,9 +40,13 @@
 
 use kernel_core::{KernelError, KernelResult};
 
+mod generic;
+mod options;
+mod queue;
 mod route;
 mod socket;
 
+pub use options::NetlinkOptions;
 pub use route::{
     AF_INET, AF_INET6, AF_UNSPEC, ARPHRD_ETHER, ARPHRD_LOOPBACK, DEFAULT_LOOPBACK_IFINDEX,
     DEFAULT_LOOPBACK_KIND, DEFAULT_LOOPBACK_MTU, DEFAULT_LOOPBACK_NAME, DEFAULT_LOOPBACK_TXQLEN,
@@ -53,10 +57,19 @@ pub use route::{
     IFF_POINTOPOINT, IFF_PORTSEL, IFF_PROMISC, IFF_RUNNING, IFF_SLAVE, IFF_UP, IFLA_ADDRESS,
     IFLA_IFALIAS, IFLA_IFNAME, IFLA_INFO_KIND, IFLA_INFO_UNSPEC, IFLA_LINKINFO, IFLA_MTU,
     IFLA_OPERSTATE, IFLA_TXQLEN, IFLA_UNSPEC, IfAddrMsg, IfInfoMsg, LOOPBACK_CHANGE_MASK,
-    LOOPBACK_FLAGS, RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE,
-    RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV6_IFADDR, RTNLGRP_LINK, RouteAddr, RouteIp, RouteLink,
-    RouteProvider, RouteSnapshot, broadcast_route_addr, broadcast_route_link, clear_route_provider,
-    route_snapshot, set_route_provider,
+    LOOPBACK_FLAGS, NDA_CACHEINFO, NDA_CACHEINFO_LEN, NDA_DST, NDA_LLADDR, NDA_UNSPEC, NUD_DELAY,
+    NUD_FAILED, NUD_INCOMPLETE, NUD_NOARP, NUD_PERMANENT, NUD_PROBE, NUD_REACHABLE, NUD_STALE,
+    NdMsg, RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_DEFAULT,
+    RT_TABLE_LOCAL, RT_TABLE_MAIN, RT_TABLE_UNSPEC, RTA_CACHEINFO, RTA_DST, RTA_GATEWAY, RTA_IIF,
+    RTA_METRICS, RTA_MULTIPATH, RTA_OIF, RTA_PREF, RTA_PREFSRC, RTA_PRIORITY, RTA_SRC, RTA_TABLE,
+    RTA_UNSPEC, RTA_VIA, RTM_F_CLONED, RTM_F_LOOKUP_TABLE, RTN_ANYCAST, RTN_BLACKHOLE,
+    RTN_BROADCAST, RTN_LOCAL, RTN_MULTICAST, RTN_PROHIBIT, RTN_THROW, RTN_UNICAST, RTN_UNREACHABLE,
+    RTN_UNSPEC, RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV4_ROUTE, RTNLGRP_IPV4_RULE, RTNLGRP_IPV6_IFADDR,
+    RTNLGRP_IPV6_ROUTE, RTNLGRP_IPV6_RULE, RTNLGRP_LINK, RTNLGRP_NEIGH, RTNLGRP_NOTIFY, RTNLGRP_TC,
+    RTPROT_BOOT, RTPROT_DHCP, RTPROT_KERNEL, RTPROT_RA, RTPROT_REDIRECT, RTPROT_STATIC,
+    RTPROT_UNSPEC, RouteAddr, RouteEntry, RouteIp, RouteLink, RouteNeighbor, RouteProvider,
+    RouteSnapshot, RtMsg, broadcast_route_addr, broadcast_route_entry, broadcast_route_link,
+    broadcast_route_neighbor, clear_route_provider, route_snapshot, set_route_provider,
 };
 pub use socket::{
     MAX_QUEUED_BYTES, MAX_QUEUED_MESSAGES, NetlinkReceived, NetlinkSocket, broadcast_uevent,
@@ -68,6 +81,8 @@ pub const AF_NETLINK: u16 = 16;
 pub const NETLINK_ROUTE: u32 = 0;
 /// `NETLINK_KOBJECT_UEVENT`.
 pub const NETLINK_KOBJECT_UEVENT: u32 = 15;
+/// `NETLINK_GENERIC`.
+pub const NETLINK_GENERIC: u32 = 16;
 /// `sizeof(struct sockaddr_nl)`.
 pub const SOCKADDR_NL_LEN: usize = 12;
 
@@ -85,6 +100,17 @@ pub const NLMSG_ERROR: u16 = 2;
 pub const NLMSG_DONE: u16 = 3;
 pub const NLMSG_OVERRUN: u16 = 4;
 pub const NLMSG_MIN_TYPE: u16 = 16;
+/// `GENL_ID_CTRL` generic netlink controller family id.
+pub const GENL_ID_CTRL: u16 = 16;
+/// Length of `struct genlmsghdr` (`cmd`, `version`, reserved).
+pub const GENL_HDRLEN: usize = 4;
+/// Generic netlink controller commands/attributes used by the minimal handler.
+pub const CTRL_CMD_GETFAMILY: u8 = 3;
+pub const CTRL_ATTR_FAMILY_ID: u16 = 1;
+pub const CTRL_ATTR_FAMILY_NAME: u16 = 2;
+pub const CTRL_ATTR_VERSION: u16 = 3;
+pub const CTRL_ATTR_HDRSIZE: u16 = 4;
+pub const CTRL_ATTR_MAXATTR: u16 = 5;
 pub const RTM_NEWLINK: u16 = 16;
 pub const RTM_DELLINK: u16 = 17;
 pub const RTM_GETLINK: u16 = 18;
@@ -95,6 +121,26 @@ pub const RTM_GETADDR: u16 = 22;
 pub const RTM_NEWROUTE: u16 = 24;
 pub const RTM_DELROUTE: u16 = 25;
 pub const RTM_GETROUTE: u16 = 26;
+pub const RTM_NEWNEIGH: u16 = 28;
+pub const RTM_DELNEIGH: u16 = 29;
+pub const RTM_GETNEIGH: u16 = 30;
+pub const RTM_NEWRULE: u16 = 32;
+pub const RTM_DELRULE: u16 = 33;
+pub const RTM_GETRULE: u16 = 34;
+
+/// `SOL_NETLINK` option numbers.
+pub const NETLINK_ADD_MEMBERSHIP: u32 = 1;
+pub const NETLINK_DROP_MEMBERSHIP: u32 = 2;
+pub const NETLINK_PKTINFO: u32 = 3;
+pub const NETLINK_BROADCAST_ERROR: u32 = 4;
+pub const NETLINK_NO_ENOBUFS: u32 = 5;
+pub const NETLINK_RX_RING: u32 = 6;
+pub const NETLINK_TX_RING: u32 = 7;
+pub const NETLINK_LISTEN_ALL_NSID: u32 = 8;
+pub const NETLINK_LIST_MEMBERSHIPS: u32 = 9;
+pub const NETLINK_CAP_ACK: u32 = 10;
+pub const NETLINK_EXT_ACK: u32 = 11;
+pub const NETLINK_GET_STRICT_CHK: u32 = 12;
 
 /// `NLA_F_NESTED`, `NLA_F_NET_BYTEORDER` and the attribute type mask.
 pub const NLA_F_NESTED: u16 = 0x8000;
@@ -256,6 +302,8 @@ pub enum NetlinkProtocol {
     Route,
     /// `NETLINK_KOBJECT_UEVENT` (protocol 15).
     KobjectUevent,
+    /// `NETLINK_GENERIC` (protocol 16), controller-only minimal support.
+    Generic,
 }
 
 impl NetlinkProtocol {
@@ -264,6 +312,7 @@ impl NetlinkProtocol {
         match protocol {
             NETLINK_ROUTE => Some(Self::Route),
             NETLINK_KOBJECT_UEVENT => Some(Self::KobjectUevent),
+            NETLINK_GENERIC => Some(Self::Generic),
             _ => None,
         }
     }
@@ -273,6 +322,7 @@ impl NetlinkProtocol {
         match self {
             Self::Route => NETLINK_ROUTE,
             Self::KobjectUevent => NETLINK_KOBJECT_UEVENT,
+            Self::Generic => NETLINK_GENERIC,
         }
     }
 }
@@ -339,5 +389,9 @@ pub const KOBJECT_UEVENT_GROUPS: u32 = KOBJECT_UEVENT_KERNEL_GROUP | KOBJECT_UEV
 #[cfg(test)]
 pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(test)]
+mod generic_tests;
+#[cfg(test)]
+mod socket_tests;
 #[cfg(test)]
 mod tests;

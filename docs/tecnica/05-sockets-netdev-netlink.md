@@ -80,8 +80,13 @@ definidos los flags `nlmsg_flags` y algunos tipos (NOOP, ERROR, DONE, OVERRUN,
 `sockaddr_nl` mide 12 bytes en orden de host: `nl_family` (`AF_NETLINK = 16`),
 `nl_pad` ignorado, `nl_pid` y `nl_groups`. `decode_sockaddr_nl` exige longitud
 >= 12 y familia `AF_NETLINK`; `encode_sockaddr_nl` emite `nl_pad = 0`.
-`NetlinkSocket` existe para `NETLINK_ROUTE` (0) y `NETLINK_KOBJECT_UEVENT`
-(15), en `SOCK_RAW` o `SOCK_DGRAM`.
+`NetlinkSocket` existe para `NETLINK_ROUTE` (0), `NETLINK_KOBJECT_UEVENT` (15)
+y `NETLINK_GENERIC` (16), en `SOCK_RAW` o `SOCK_DGRAM`. La opción
+`SOL_NETLINK` admite `NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP` y las
+booleanas `PKTINFO`, `BROADCAST_ERROR`, `NO_ENOBUFS`, `LISTEN_ALL_NSID`,
+`CAP_ACK`, `EXT_ACK` y `GET_STRICT_CHK` (compartidas por duplicados);
+`LIST_MEMBERSHIPS` devuelve la máscara de 32 bits. Con `PKTINFO`, `recvmsg`
+adjunta `NETLINK_PKTINFO` con el `source_groups` del datagrama.
 
 ### 10.1 Bind, puertos y grupos
 
@@ -114,7 +119,7 @@ Semántica real de grupos, contrastada con systemd 262:
 ligado, `groups_mask()` la expone para `NETLINK_LIST_MEMBERSHIPS` y `bind`
 explícito la sustituye por su `nl_groups` (el autobind previo conserva la
 membresía). `NETLINK_KOBJECT_UEVENT` limita la máscara a los bits 1/2/3;
-`ROUTE` admite los 32 bits. `NETLINK_PKTINFO` sigue sin implementarse.
+`ROUTE` y `GENERIC` admiten los 32 bits.
 
 ### 10.2 Cola, envío y recepción
 
@@ -123,9 +128,10 @@ source_groups, creds }` acotada a 64 mensajes y 64 KiB
 (`MAX_QUEUED_MESSAGES`/`MAX_QUEUED_BYTES`); si se llena se descarta el nuevo,
 se incrementa `overflow` y no se bloquea. `recv`/`recv_message` no bloquean:
 sin datos devuelven `WouldBlock` (`EAGAIN`) y el llamador reintenta tras
-`poll`. `peek_len` devuelve la longitud del siguiente datagrama sin
-consumirlo; `kernel` la usa para la sonda `recv(fd, NULL, 0, MSG_PEEK |
-MSG_TRUNC)` de `systemd` (`next_datagram_size_fd`).
+`poll`. `peek_message` copia el siguiente datagrama sin consumirlo y
+`peek_len` devuelve su longitud; `recvfrom`/`recvmsg` con `MSG_PEEK` (y
+`MSG_TRUNC`, que reporta `datagram_len`) permiten la sonda de tamaño de
+`systemd` y la lectura en dos pasos de NetworkManager.
 
 `send_message(pid, groups, payload, creds)` es no bloqueante:
 
@@ -163,27 +169,56 @@ Peticiones soportadas:
 - `RTM_GETLINK` con `NLM_F_DUMP`: un `RTM_NEWLINK` con `NLM_F_MULTI` por enlace
   y `NLMSG_DONE` final. Sin dump acepta `ifinfomsg` por `ifi_index` o
   `IFLA_IFNAME`; si el índice no existe responde `NLMSG_ERROR(-ENODEV)`.
-- `RTM_GETADDR` con `NLM_F_DUMP`: un `RTM_NEWADDR` por dirección y
+- `RTM_GETADDR` con `NLM_F_DUMP`: filtra por `ifa_family`/`ifa_index` si el
+  payload no está vacío, emite un `RTM_NEWADDR` por dirección y
   `NLMSG_DONE`. Sin dump acepta `ifaddrmsg` y filtra por índice/familia/prefix
   y, opcionalmente, `IFA_LOCAL`/`IFA_ADDRESS`.
-- `RTM_GETROUTE` con `NLM_F_DUMP` devuelve `NLMSG_DONE` vacío; sin dump,
-  `EOPNOTSUPP`.
+- `RTM_GETROUTE` con `NLM_F_DUMP`: filtra por `rtm_family`, tabla no nula
+  (`rtm_table` o `RTA_TABLE`), `rtm_protocol` no nulo y `rtm_type` no nulo;
+  emite `RTM_NEWROUTE` con `NLM_F_MULTI` y `NLMSG_DONE`. Sin dump hace una
+  búsqueda de prefijo más largo por `RTA_DST` (y filtros opcionales de tabla,
+  `RTA_OIF` y protocolo), devuelve `RTM_NEWROUTE` con `RTM_F_CLONED` o
+  `-ENETUNREACH`; sin `RTA_DST` es `-EINVAL`.
+- `RTM_GETNEIGH` con `NLM_F_DUMP`: filtra por familia, índice y máscara de
+  estado; emite `RTM_NEWNEIGH` con `NDA_DST`/`NDA_LLADDR`/`NDA_CACHEINFO` y
+  `NLMSG_DONE`. Sin dump busca por `ndm_ifindex`/`NDA_DST` y devuelve
+  `-ENOENT` si no existe.
 - `RTM_NEWLINK`/`RTM_SETLINK` aceptan cambios de `IFF_UP`/`IFF_RUNNING`
-  (máscara `LOOPBACK_CHANGE_MASK`) sobre `lo`, actualizan el inventario y hacen
-  ACK si `NLM_F_ACK`; un índice desconocido es `-ENODEV` y otros bits de cambio
-  `-EOPNOTSUPP`.
+  (máscara `LOOPBACK_CHANGE_MASK`) sobre `lo`, actualizan el inventario,
+  difunden `RTM_NEWLINK` al grupo `RTNLGRP_LINK` y hacen ACK si `NLM_F_ACK`;
+  un índice desconocido es `-ENODEV` y otros bits de cambio `-EOPNOTSUPP`.
 - `RTM_NEWADDR`/`RTM_DELADDR` parsean `ifaddrmsg` más `IFA_LOCAL`/`IFA_ADDRESS`,
-  `IFA_LABEL`, `IFA_BROADCAST` y actualizan el inventario por defecto; con un
-  provider de solo lectura devuelven `-EOPNOTSUPP`.
+  `IFA_LABEL`, `IFA_BROADCAST`, actualizan el inventario por defecto y
+  difunden `RTM_NEWADDR`/`RTM_DELADDR` a `RTNLGRP_IPV4_IFADDR` o
+  `RTNLGRP_IPV6_IFADDR`; con un provider de solo lectura devuelven
+  `-EOPNOTSUPP`.
+- `RTM_NEWROUTE`/`RTM_DELROUTE` parsean `rtmsg` más `RTA_DST`, `RTA_GATEWAY`,
+  `RTA_OIF`, `RTA_PRIORITY`, `RTA_PREFSRC` y `RTA_TABLE`; validan familia,
+  prefijo, gateway y enlace (`-EAFNOSUPPORT`/`-EINVAL`/`-ENODEV`), rechazan
+  `RTA_MULTIPATH`/`RTA_VIA`/`RTA_SRC` con `-EOPNOTSUPP`, actualizan el
+  inventario, con `NLM_F_EXCL` devuelven `-EEXIST` si la clave existe y `DEL`
+  inexistente es `-ESRCH`; difunden a `RTNLGRP_IPV4_ROUTE`/`RTNLGRP_IPV6_ROUTE`.
+- `RTM_NEWNEIGH`/`RTM_DELNEIGH` parsean `ndmsg` más `NDA_DST`/`NDA_LLADDR`,
+  validan enlace y familia y difunden a `RTNLGRP_NEIGH`; `DEL` inexistente es
+  `-ENOENT`.
 
-Cada petición con `NLM_F_ACK` recibe `NLMSG_ERROR(error = 0)` con el `nlmsghdr`
-original ecoado. Los atributos de enlace son `ifi_type`, `ifi_flags`,
-`ifi_change`, `IFLA_IFNAME`, `IFLA_MTU`, `IFLA_ADDRESS`, `IFLA_OPERSTATE`,
-`IFLA_TXQLEN`, `IFLA_IFALIAS` y `IFLA_LINKINFO` anidado con `IFLA_INFO_KIND`.
+Cada petición no dump con `NLM_F_ACK` recibe `NLMSG_ERROR(error = 0)` con el
+`nlmsghdr` original ecoado; los dumps no añaden ACK tras `NLMSG_DONE`, como
+Linux. Los errores de payload responden `NLMSG_ERROR(-errno)` con `seq`/`pid`.
+Los atributos de enlace son `ifi_type`, `ifi_flags`, `ifi_change`,
+`IFLA_IFNAME`, `IFLA_MTU`, `IFLA_ADDRESS`, `IFLA_OPERSTATE`, `IFLA_TXQLEN`,
+`IFLA_IFALIAS` y `IFLA_LINKINFO` anidado con `IFLA_INFO_KIND`.
 Los de dirección son `IFA_ADDRESS`, `IFA_LOCAL` (mismos bytes), `IFA_LABEL`,
 `IFA_BROADCAST` solo IPv4 si existe y `IFA_CACHEINFO` de 16 bytes a cero. Las
-constantes `IFLA_*`, `IFA_*`, `IFF_*`, `IF_OPER_*`, `RT_SCOPE_*`, `RTNLGRP_*`,
-`ARPHRD_*`, `AF_*` y `RTM_*` se exportan desde `netlink`.
+constantes `IFLA_*`, `IFA_*`, `RTA_*`, `NDA_*`, `NUD_*`, `RTN_*`, `RTPROT_*`,
+`RT_TABLE_*`, `IFF_*`, `IF_OPER_*`, `RT_SCOPE_*`, `RTNLGRP_*`, `ARPHRD_*`,
+`AF_*` y `RTM_*` se exportan desde `netlink`.
+
+`NETLINK_GENERIC` se limita al controlador: acepta bind/membresías y responde
+al dump `GENL_ID_CTRL` con `NLMSG_DONE` vacío; `CTRL_CMD_GETFAMILY` devuelve
+`-ENOENT` y el resto `-EOPNOTSUPP`. Esto evita que NetworkManager falle al
+abrir sus dos sockets genéricos al arrancar sin simular familias que el kernel
+no ofrece.
 
 ### 10.4 Inventario, provider y hotplug
 
@@ -196,19 +231,21 @@ host). `clear_route_provider` retira el provider y reinicia ese inventario.
 El `kernel` instala su provider con `set_route_provider(Arc<dyn RouteProvider>)`
 en `kernel/src/net/route.rs` (inventario `lo` + interfaz activa y broadcast al
 publicar la pila).
-`RouteProvider` exige `snapshot() -> RouteSnapshot { links, addrs }` y ofrece
-`set_link_flags`, `add_addr` y `del_addr` con implementación por defecto
+`RouteProvider` exige `snapshot() -> RouteSnapshot { links, addrs, routes,
+neighbors }` y ofrece `set_link_flags`, `add_addr`, `del_addr`, `add_route`,
+`del_route`, `add_neighbor` y `del_neighbor` con implementación por defecto
 `EOPNOTSUPP` para providers de solo lectura. Un provider de solo lectura que
 devuelva `EOPNOTSUPP` al cambiar flags de `lo` recibe un ACK igualmente: el
 cambio se guarda como overlay de flags de loopback aplicado a los snapshots
-siguientes. `route_snapshot()` devuelve el snapshot activo. Para hotplug, el
-`kernel` llama a
-`broadcast_route_link(&RouteLink, added)` y
-`broadcast_route_addr(&RouteAddr, added)`: el primero emite
-`RTM_NEWLINK`/`RTM_DELLINK` al grupo `RTNLGRP_LINK = 1`; el segundo emite
-`RTM_NEWADDR`/`RTM_DELADDR` a `RTNLGRP_IPV4_IFADDR = 5` o
-`RTNLGRP_IPV6_IFADDR = 9` según la familia. La suscripción se toma de la
-máscara del socket (`bind`/`set_membership`, bit `1 << (grupo - 1)`), el origen
-es `pid = 0`, `source_groups = bit del grupo` y credenciales cero; `broadcast_*`
+siguientes. Tras una mutación correcta se difunde la notificación multicast
+correspondiente. `route_snapshot()` devuelve el snapshot activo. Para hotplug,
+el `kernel` llama a `broadcast_route_link(&RouteLink, added)`,
+`broadcast_route_addr(&RouteAddr, added)`, `broadcast_route_entry(&RouteEntry,
+added)` y `broadcast_route_neighbor(&RouteNeighbor, added)`: emiten
+`RTM_NEW*`/`RTM_DEL*` a `RTNLGRP_LINK = 1`, `RTNLGRP_NEIGH = 3`,
+`RTNLGRP_IPV4_IFADDR = 5`, `RTNLGRP_IPV4_ROUTE = 7`, `RTNLGRP_IPV6_IFADDR = 9`
+o `RTNLGRP_IPV6_ROUTE = 11` según el caso. La suscripción se toma de la máscara
+del socket (`bind`/`set_membership`, bit `1 << (grupo - 1)`), el origen es
+`pid = 0`, `source_groups = bit del grupo` y credenciales cero; `broadcast_*`
 devuelve cuántos sockets aceptaron el datagrama. Los uevent (`KOBJECT_UEVENT`)
 mantienen su semántica de grupo 1.
