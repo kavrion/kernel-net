@@ -60,7 +60,10 @@ Integración real:
   cada `send` encola un mensaje entero y cada `recv` consume uno, truncando al
   buffer del receptor y liberando el tamaño completo; una cola llena devuelve
   `EAGAIN`/`WouldBlock`, un mensaje mayor es `EMSGSIZE` y el cierre/`shutdown`
-  produce EOF o `EPIPE` tras drenar la cola. El kernel duplica/instala los fds,
+  produce EOF o `EPIPE` tras drenar la cola. El módulo expone además
+  `UnixSocket::new`/`pair`, `kind`, `nonblock`/`set_nonblock`,
+  `is_connected`/`is_listening`, `peek` y `remove_registered_path` para retirar
+  del registro un pathname desenlazado. El kernel duplica/instala los fds,
   cierra los no entregados y despierta a los waiters al escribir y cuando una
   lectura drena capacidad de stream o seqpacket (fuera de la ruta de
   finalización).
@@ -84,9 +87,10 @@ definidos los flags `nlmsg_flags` y algunos tipos (NOOP, ERROR, DONE, OVERRUN,
 y `NETLINK_GENERIC` (16), en `SOCK_RAW` o `SOCK_DGRAM`. La opción
 `SOL_NETLINK` admite `NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP` y las
 booleanas `PKTINFO`, `BROADCAST_ERROR`, `NO_ENOBUFS`, `LISTEN_ALL_NSID`,
-`CAP_ACK`, `EXT_ACK` y `GET_STRICT_CHK` (compartidas por duplicados);
-`LIST_MEMBERSHIPS` devuelve la máscara de 32 bits. Con `PKTINFO`, `recvmsg`
-adjunta `NETLINK_PKTINFO` con el `source_groups` del datagrama.
+  `CAP_ACK`, `EXT_ACK` y `GET_STRICT_CHK` (compartidas por duplicados); una
+  opción desconocida devuelve `ENOPROTOOPT`. `LIST_MEMBERSHIPS` devuelve la
+  máscara de 32 bits. Con `PKTINFO`, `recvmsg` adjunta `NETLINK_PKTINFO` con
+  el `source_groups` del datagrama.
 
 ### 10.1 Bind, puertos y grupos
 
@@ -157,12 +161,17 @@ motor.
 ### 10.3 `NETLINK_ROUTE`: inventario, peticiones y atributos
 
 `send_message(0, 0, ...)` sobre un socket `NETLINK_ROUTE` despacha el datagrama
-al kernel en vez de descartarlo. Se valida cada `nlmsghdr` (`len >= 16`,
+al kernel en vez de descartarlo. Se valida el primer `nlmsghdr` (`len >= 16`,
 `len <= restante` y `NLMSG_ALIGN(len) <= restante`) y se admiten varios
-mensajes concatenados por datagrama; un marco inválido devuelve `EINVAL` en
-`sendto`, mientras que un error de payload genera `NLMSG_ERROR` con el `seq` y
-`pid` de la petición. Las respuestas se encolan en el mismo socket con origen
-`pid = 0`, grupo 0 y credenciales cero.
+mensajes concatenados por datagrama. Como Linux, el despacho tolera padding de
+ceros tras el último mensaje y un último frame no alineado (procesa el mensaje
+y termina); es necesario para las peticiones de dump de iproute2. Un primer
+mensaje malformado sigue devolviendo `EINVAL` en `sendto`, mientras que un
+error de payload genera `NLMSG_ERROR` con el `seq` y `pid` de la petición. Si
+el primer `nlmsghdr` de la petición llega con `nlmsg_pid = 0`, el socket lo
+sustituye por el pid del emisor antes del despacho, de modo que el ACK o el
+error ecoado lleva el pid real. Las respuestas se encolan en el mismo socket
+con origen `pid = 0`, grupo 0 y credenciales cero.
 
 Peticiones soportadas:
 
@@ -203,22 +212,25 @@ Peticiones soportadas:
   `-ENOENT`.
 
 Cada petición no dump con `NLM_F_ACK` recibe `NLMSG_ERROR(error = 0)` con el
-`nlmsghdr` original ecoado; los dumps no añaden ACK tras `NLMSG_DONE`, como
-Linux. Los errores de payload responden `NLMSG_ERROR(-errno)` con `seq`/`pid`.
-Los atributos de enlace son `ifi_type`, `ifi_flags`, `ifi_change`,
-`IFLA_IFNAME`, `IFLA_MTU`, `IFLA_ADDRESS`, `IFLA_OPERSTATE`, `IFLA_TXQLEN`,
-`IFLA_IFALIAS` y `IFLA_LINKINFO` anidado con `IFLA_INFO_KIND`.
+`nlmsghdr` de la petición ecoado (con el `nlmsg_pid` del emisor si llegó a 0);
+los dumps no añaden ACK tras `NLMSG_DONE`, como Linux. Los errores de payload
+responden `NLMSG_ERROR(-errno)` con `seq`/`pid`. Los atributos de enlace son
+`ifi_type`, `ifi_flags`, `ifi_change`, `IFLA_IFNAME`, `IFLA_MTU`,
+`IFLA_ADDRESS`, `IFLA_OPERSTATE`, `IFLA_TXQLEN`, `IFLA_IFALIAS` e
+`IFLA_LINKINFO` anidado con `IFLA_INFO_KIND` solo cuando `RouteLink::kind` no
+está vacío; `RouteLink::ethernet` lo deja vacío y no emite `IFLA_INFO_KIND`.
 Los de dirección son `IFA_ADDRESS`, `IFA_LOCAL` (mismos bytes), `IFA_LABEL`,
 `IFA_BROADCAST` solo IPv4 si existe y `IFA_CACHEINFO` de 16 bytes a cero. Las
 constantes `IFLA_*`, `IFA_*`, `RTA_*`, `NDA_*`, `NUD_*`, `RTN_*`, `RTPROT_*`,
 `RT_TABLE_*`, `IFF_*`, `IF_OPER_*`, `RT_SCOPE_*`, `RTNLGRP_*`, `ARPHRD_*`,
 `AF_*` y `RTM_*` se exportan desde `netlink`.
 
-`NETLINK_GENERIC` se limita al controlador: acepta bind/membresías y responde
-al dump `GENL_ID_CTRL` con `NLMSG_DONE` vacío; `CTRL_CMD_GETFAMILY` devuelve
-`-ENOENT` y el resto `-EOPNOTSUPP`. Esto evita que NetworkManager falle al
-abrir sus dos sockets genéricos al arrancar sin simular familias que el kernel
-no ofrece.
+`NETLINK_GENERIC` se limita al controlador: acepta sockets, bind y membresías
+a través del motor compartido, y responde al dump `GENL_ID_CTRL` con
+`NLMSG_DONE` vacío; `CTRL_CMD_GETFAMILY` devuelve `-ENOENT` y el resto
+`-EOPNOTSUPP`. No expone ni simula familias. Esto evita que NetworkManager
+falle al abrir sus dos sockets genéricos al arrancar sin simular familias que
+el kernel no ofrece.
 
 ### 10.4 Inventario, provider y hotplug
 
@@ -227,6 +239,12 @@ por defecto es `lo` (`ifindex = 1`, tipo `ARPHRD_LOOPBACK`, flags
 `IFF_UP|IFF_LOOPBACK|IFF_RUNNING`, MTU 65536, `txqlen = 1000`, kind `lo`) con
 `127.0.0.1/8` (scope host, broadcast `127.255.255.255`) y `::1/128` (scope
 host). `clear_route_provider` retira el provider y reinicia ese inventario.
+
+`RouteLink::ethernet(ifindex, name, address)` construye un enlace Ethernet de
+laboratorio: tipo `ARPHRD_ETHER`, MTU 1500, `txqlen = 1000`, flags
+`IFF_BROADCAST|IFF_MULTICAST`, `operstate` down y `kind` vacío, por lo que no
+se emite `IFLA_LINKINFO`/`IFLA_INFO_KIND`. El provider real sitúa `lo` en
+ifindex 1 y `eth0` en ifindex 2.
 
 El `kernel` instala su provider con `set_route_provider(Arc<dyn RouteProvider>)`
 en `kernel/src/net/route.rs` (inventario `lo` + interfaz activa y broadcast al

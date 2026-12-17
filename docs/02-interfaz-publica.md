@@ -34,15 +34,17 @@ Detalle canónico: [`tecnica/01-arquitectura-formatos.md`](tecnica/01-arquitectu
   `SocketTable` con descriptores desde 3.
 - `netdev`: trait `NetDevice` y `NetdevFlags`.
 - `loopback`: `LoopbackDevice` con MTU 65536, cola acotada y `set_up`.
-- `unix`: `UnixAddr` (`Path`/`Abstract`), `UnixSocketType`
+- `unix`: `AF_UNIX`, `UnixAddr` (`Path`/`Abstract`), `UnixSocketType`
   (`Stream`/`Datagram`/`Seqpacket`), `UnixSocket`, `UnixRights`
   (`Arc<dyn Any + Send + Sync>` opaco para `SCM_RIGHTS`), `UnixReceived`,
-  `decode_addr`/`encode_addr`, `SOCKADDR_UN_LEN`, `UNIX_PATH_MAX`,
-  `UNIX_STREAM_CAPACITY`, `UNIX_DATAGRAM_MAX`, `UNIX_DATAGRAM_SIZE`,
-  `UNIX_SEQPACKET_MAX_MESSAGES`, `UNIX_SEQPACKET_CAPACITY`,
-  `UNIX_SEQPACKET_MAX_MESSAGE` y `UNIX_MAX_BACKLOG`. `UnixSocket` expone
-  `bind`, `connect`/`connect_with_creds`, `listen`, `accept`, `send`,
-  `send_to`, `recv`, `recv_from`, `shutdown`, `local_addr`/`peer_addr`,
+  `decode_addr`/`encode_addr`/`remove_registered_path`, `SOCKADDR_UN_LEN`,
+  `UNIX_PATH_MAX`, `UNIX_STREAM_CAPACITY`, `UNIX_DATAGRAM_MAX`,
+  `UNIX_DATAGRAM_SIZE`, `UNIX_SEQPACKET_MAX_MESSAGES`,
+  `UNIX_SEQPACKET_CAPACITY`, `UNIX_SEQPACKET_MAX_MESSAGE` y
+  `UNIX_MAX_BACKLOG`. `UnixSocket` expone `new`, `pair`, `kind`,
+  `nonblock`/`set_nonblock`, `bind`, `connect`/`connect_with_creds`, `listen`,
+  `accept`, `send`, `send_to`, `recv`, `recv_from`, `peek`, `shutdown`,
+  `local_addr`/`peer_addr`, `is_connected`/`is_listening`,
   `readable`/`writable`/`hangup`, `set_owner_creds`/`set_peer_creds`/
   `peer_creds`, las variantes con credenciales `send_with_creds`,
   `send_to_with_creds`, `recv_from_with_creds`, las variantes con derechos
@@ -64,14 +66,23 @@ Detalle canónico: [`tecnica/01-arquitectura-formatos.md`](tecnica/01-arquitectu
   `KOBJECT_UEVENT_UDEV_GROUP`, `KOBJECT_UEVENT_GROUPS` y constantes
   `SOL_NETLINK` (`NETLINK_ADD_MEMBERSHIP`, `DROP_MEMBERSHIP`, `PKTINFO`,
   `BROADCAST_ERROR`, `NO_ENOBUFS`, `LISTEN_ALL_NSID`, `LIST_MEMBERSHIPS`,
-  `CAP_ACK`, `EXT_ACK`, `GET_STRICT_CHK`). `NetlinkSocket` expone `bind`,
-  `local_addr`, `send_message`, `push_event`, `recv_message`/`peek_message`/
-  `recv`, `peek_len`, `set_membership`, `groups_mask`, `set_option_flag`/
-  `option_flag`, `pktinfo`, `readable`, `writable`, `overflow_count` y
-  `queued_messages`. Para `NETLINK_ROUTE`: `IfInfoMsg`, `IfAddrMsg`, `RtMsg`,
-  `NdMsg`, `RouteLink`, `RouteAddr`, `RouteEntry`, `RouteNeighbor`, `RouteIp`,
-  `RouteSnapshot`, `RouteProvider`, `set_route_provider`, `clear_route_provider`,
-  `route_snapshot`, `broadcast_route_link`, `broadcast_route_addr`,
-  `broadcast_route_entry`, `broadcast_route_neighbor` y constantes `RTM_*`,
-  `RTA_*`, `NDA_*`, `NUD_*`, `RTN_*`, `RTPROT_*`, `RT_TABLE_*`, `IFLA_*`,
-  `IFA_*`, `IFF_*`, `IF_OPER_*`, `RT_SCOPE_*`, `RTNLGRP_*`, `AF_*`, `ARPHRD_*`.
+  `CAP_ACK`, `EXT_ACK`, `GET_STRICT_CHK`). `NetlinkSocket` expone `new`,
+  `protocol`, `socket_type`, `bind`, `local_addr`, `nonblock`/`set_nonblock`,
+  `send_message`, `push_event`, `recv_message`/`peek_message`/`recv`,
+  `peek_len`, `set_membership`, `groups_mask`, `set_option_flag`/`option_flag`
+  (opción desconocida `ENOPROTOOPT`), `pktinfo`, `readable`, `writable`,
+  `overflow_count` y `queued_messages`. Para `NETLINK_ROUTE`: `IfInfoMsg`,
+  `IfAddrMsg`, `RtMsg`, `NdMsg`, `RouteLink`, `RouteAddr`, `RouteEntry`,
+  `RouteNeighbor`, `RouteIp`, `RouteSnapshot`, `RouteProvider`,
+  `set_route_provider`, `clear_route_provider`, `route_snapshot`,
+  `broadcast_route_link`, `broadcast_route_addr`, `broadcast_route_entry`,
+  `broadcast_route_neighbor` y constantes `RTM_*`, `RTA_*`, `NDA_*`, `NUD_*`,
+  `RTN_*`, `RTPROT_*`, `RT_TABLE_*`, `IFLA_*`, `IFA_*`, `IFF_*`, `IF_OPER_*`,
+  `RT_SCOPE_*`, `RTNLGRP_*`, `AF_*`, `ARPHRD_*`. El despacho `NETLINK_ROUTE`
+  tolera padding de ceros tras el último mensaje y un último frame no alineado,
+  como Linux (necesario para iproute2), pero un primer mensaje malformado es
+  `EINVAL`; si el primer `nlmsghdr` llega con `nlmsg_pid = 0`, `NETLINK_ROUTE`
+  y `NETLINK_GENERIC` lo sustituyen por el pid del emisor para que ACK y
+  errores lo reflejen. `RouteLink::ethernet` deja `kind` vacío y no emite
+  `IFLA_LINKINFO`/`IFLA_INFO_KIND`; el inventario sitúa `lo` en ifindex 1
+  (`ARPHRD_LOOPBACK`) y la Ethernet física en ifindex 2 (`ARPHRD_ETHER`).

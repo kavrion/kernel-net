@@ -1,12 +1,14 @@
 # kernel-net — documentación técnica
 
-**Versión:** 0.6 · **Estado:** pila IPv4 mínima con ARP, ICMP echo, UDP y TCP
+**Versión:** 0.7 · **Estado:** pila IPv4 mínima con ARP, ICMP echo, UDP y TCP
 cliente/servidor pasivo, `AF_UNIX` stream/datagram/seqpacket con credenciales y
 derechos por segmento o mensaje, netlink con grupos/cola/envío usuario-usuario,
-`NETLINK_ROUTE` con inventario loopback/rutas/vecinos, peticiones GET/NEW/SET/DEL,
-ACK/DONE, multicast de enlaces/direcciones/rutas/vecinos, `NETLINK_GENERIC`
-mínimo para NetworkManager y un núcleo de cliente DHCP; 182 tests de host (125
-unitarios y 57 de integración).
+`NETLINK_ROUTE` de laboratorio con inventario loopback/Ethernet, dumps
+GETLINK/GETADDR/GETROUTE/GETNEIGH, mutaciones NEW/SET de enlace y NEW/DEL de
+dirección/ruta/vecino, ACK/DONE, multicast de enlaces/direcciones/rutas/vecinos
+y tolerancia a padding final como Linux, `NETLINK_GENERIC` mínimo (solo
+controlador) y un núcleo de cliente DHCP; 183 tests de host (126 unitarios y 57
+de integración).
 
 Este archivo es el índice de la documentación técnica. El contenido de diseño
 vive en `docs/tecnica/`, una página por tema; cada página conserva la

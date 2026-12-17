@@ -52,32 +52,62 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
   seqpacket.
 - netlink: bind por protocolo/puerto con autobind, `EADDRINUSE`, grupos
   `KOBJECT_UEVENT` 1 (kernel), 2 (udev) y combinación 3; `NETLINK_GENERIC`
-  acepta sockets, bind y membresías; cola acotada por socket (64 mensajes/64
-  KiB) con `Datagram` que guarda origen, grupo y credenciales; registro global
-  `Weak` con poda; envío usuario-usuario unicast/multicast no bloqueante;
-  `broadcast_uevent`/snapshot solo al grupo 1; `recv_message`/`peek_message`
-  devuelven metadatos y `datagram_len`, y `peek_len` expone la sonda
-  `MSG_PEEK|MSG_TRUNC`; `set_membership`/`groups_mask` implementan
+  mínimo (solo controlador) acepta sockets, bind y membresías; cola acotada
+  por socket (64 mensajes/64 KiB) con `Datagram` que guarda origen, grupo y
+  credenciales; registro global `Weak` con poda; envío usuario-usuario
+  unicast/multicast no bloqueante; `broadcast_uevent`/snapshot solo al grupo 1;
+  `recv_message`/`peek_message` devuelven metadatos y `datagram_len`, y
+  `peek_len` expone la sonda `MSG_PEEK|MSG_TRUNC`;
+  `set_membership`/`groups_mask` implementan
   `NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/`LIST_MEMBERSHIPS` (la membresía
   pre-bind se conserva en autobind y el bind explícito la sustituye).
-  `SOL_NETLINK` almacena además `PKTINFO`, `BROADCAST_ERROR`, `NO_ENOBUFS`,
-  `LISTEN_ALL_NSID`, `CAP_ACK`, `EXT_ACK` y `GET_STRICT_CHK`; con `PKTINFO`
-  `recvmsg` añade un cmsg `NETLINK_PKTINFO`. `KOBJECT_UEVENT` entrega payloads
-  crudos. `ROUTE` usa el mismo motor y añade inventario/provider
-  (`RouteSnapshot` con enlaces, direcciones, rutas y vecinos; `RouteProvider`,
-  `set_route_provider`, `clear_route_provider`, `route_snapshot`), loopback
-  por defecto (`lo`, `127.0.0.1/8`, `::1/128`, rutas de loopback y sin
-  vecinos), despacho de `RTM_GETLINK`/`GETADDR`/`GETROUTE`/`GETNEIGH` y
-  `RTM_NEWLINK`/`SETLINK`/`NEWADDR`/`DELADDR`/`NEWROUTE`/`DELROUTE`/
-  `NEWNEIGH`/`DELNEIGH`, dumps con `NLM_F_MULTI` + `NLMSG_DONE` (sin ACK
-  adicional), ACK/errores con `seq`/`pid` eco y multicast de mutaciones a
-  `RTNLGRP_LINK`, `RTNLGRP_IPV4_IFADDR`, `RTNLGRP_IPV6_IFADDR`,
-  `RTNLGRP_IPV4_ROUTE`, `RTNLGRP_IPV6_ROUTE` y `RTNLGRP_NEIGH`. `GENERIC`
-  responde al dump del controlador con `NLMSG_DONE` vacío, `ENOENT` al buscar
-  familias y `EOPNOTSUPP` a peticiones no soportadas. No hay tabla FIB mutable
-  en `kernel-net` ni ACK extendido con TLVs.
-- 182 tests de host: 125 unitarios por módulo (32 en `netlink/tests.rs`,
-  `socket_tests.rs` y `generic_tests.rs`, 18 en `netlink/route/`,
-  9 en `unix/seqpacket.rs` y 2 en `unix/addr_tests.rs`) y 57 de integración en
-  `tests/` (`stack.rs`, `stack_ipv4.rs`, `tcp_stack.rs`, `tcp_server.rs`,
-  `dhcp.rs`).
+  `SOL_NETLINK` almacena `PKTINFO`, `BROADCAST_ERROR`, `NO_ENOBUFS`,
+  `LISTEN_ALL_NSID`, `CAP_ACK`, `EXT_ACK` y `GET_STRICT_CHK` (las opciones
+  desconocidas son `ENOPROTOOPT`); con `PKTINFO` `recvmsg` añade un cmsg
+  `NETLINK_PKTINFO`. `KOBJECT_UEVENT` entrega payloads crudos. `ROUTE` usa el
+  mismo motor y añade inventario/provider (`RouteSnapshot` con enlaces,
+  direcciones, rutas y vecinos; `RouteProvider`, `set_route_provider`,
+  `clear_route_provider`, `route_snapshot`), loopback por defecto (`lo`,
+  ifindex 1, `ARPHRD_LOOPBACK`, `127.0.0.1/8`, `::1/128`, rutas de loopback y
+  sin vecinos), enlace Ethernet físico en ifindex 2 con `ARPHRD_ETHER`
+  (`RouteLink::ethernet` deja `kind` vacío y no emite `IFLA_INFO_KIND`),
+  despacho de `RTM_GETLINK`/`GETADDR`/`GETROUTE`/`GETNEIGH` y mutaciones
+  `RTM_NEWLINK`/`SETLINK` (enlace), `NEWADDR`/`DELADDR`, `NEWROUTE`/`DELROUTE`
+  y `NEWNEIGH`/`DELNEIGH`, dumps con `NLM_F_MULTI` + `NLMSG_DONE` (sin ACK
+  adicional), ACK/errores con `seq`/`pid` eco (si el primer header llega con
+  `nlmsg_pid = 0`, el socket lo sustituye por el pid del emisor antes del
+  despacho) y multicast de mutaciones a `RTNLGRP_LINK`,
+  `RTNLGRP_IPV4_IFADDR`, `RTNLGRP_IPV6_IFADDR`, `RTNLGRP_IPV4_ROUTE`,
+  `RTNLGRP_IPV6_ROUTE` y `RTNLGRP_NEIGH`. El despacho tolera padding de ceros
+  tras el último mensaje y un último frame no alineado, como Linux (necesario
+  para iproute2); un primer mensaje malformado sigue devolviendo `EINVAL`.
+  `GENERIC` responde solo al dump del controlador con `NLMSG_DONE` vacío,
+  `ENOENT` al buscar familias y `EOPNOTSUPP` a peticiones no soportadas (no
+  expone familias). No hay tabla FIB mutable en `kernel-net` ni ACK extendido
+  con TLVs.
+- 183 tests de host: 126 unitarios por módulo (51 en netlink: 28 en
+  `netlink/tests.rs`, 2 en `socket_tests.rs`, 2 en `generic_tests.rs` y 19 en
+  `netlink/route/`; 20 en `unix.rs`, 9 en `unix/seqpacket.rs`, 2 en
+  `unix/addr_tests.rs`) y 57 de integración en `tests/` (`stack.rs`,
+  `stack_ipv4.rs`, `tcp_stack.rs`, `tcp_server.rs`, `dhcp.rs`).
+
+## Validación vigente
+
+- Host: `cargo test` del workspace, clippy para host y UEFI, y `cargo fmt`
+  pasan sin errores.
+- QEMU/OVMF: arranque final en ~41 s; NetworkManager muestra `lo` y `eth0`
+  como connected (externally); `ip a`, `ip route` y las pruebas HTTP/TCP contra
+  `10.0.2.2` funcionan; 0 unidades systemd fallidas y el único `errno`
+  observado es `enosys` (467), benigno.
+
+## Limitaciones observadas y pendientes obligatorios
+
+- `ping` falla porque faltan sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` en el
+  kernel; este crate solo responde echo reply dentro de `NetStack`.
+- El DNS externo no se puede verificar en el entorno de pruebas actual.
+- LUKS y btrfs quedan fuera del MVP.
+- El taint `old-kernel` aparece porque `uname` informa 0.1.0.
+- Pendientes obligatorios del propietario:
+  1. Identidad del kernel Kavrion sin romper la ABI Linux.
+  2. Reducir el tiempo de arranque.
+  3. Garantizar la instalación completa de `xinstall`.

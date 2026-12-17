@@ -8,10 +8,12 @@ conecta sobre un `NetDevice`; la pila no depende del scheduler ni de hardware.
 Estado: parsers y cabeceras, checksum, ARP, IPv4/ICMP echo, UDP, TCP activo y
 servidor pasivo, `AF_UNIX` (stream/datagram/seqpacket), `NetStack`, DHCP puro
 y netlink (`KOBJECT_UEVENT`/`ROUTE`/`GENERIC` mínimo con grupos, cola,
-membresía, envío usuario-usuario, inventario/provider rtnetlink con loopback,
-rutas, vecinos, peticiones GET/NEW/SET/DEL, ACK/DONE correctos y multicast de
-enlaces, direcciones, rutas y vecinos) implementados; 182 tests de host (125
-unitarios y 57 de integración).
+membresía, envío usuario-usuario, inventario/provider rtnetlink con loopback y
+enlace Ethernet, dumps GETLINK/GETADDR/GETROUTE/GETNEIGH, mutaciones NEW/SET
+de enlace y NEW/DEL de direcciones, rutas y vecinos, ACK/DONE correctos,
+multicast de enlaces, direcciones, rutas y vecinos, y tolerancia a padding
+final como Linux) implementados; 183 tests de host (126 unitarios y 57 de
+integración).
 
 | Página | Contenido |
 |---|---|
