@@ -1,17 +1,15 @@
 //! Active and passive TCP connection state, demultiplexing and segment
 //! handling for [`NetStack`](super::NetStack).
 //!
-//! This module owns the per-port connection table, the receive window
-//! advertised from the free receive-queue space and the handshake/ACK/FIN/RST
-//! logic. Passive opens are kept by [`TcpListener`] (see `server.rs`); each
-//! accepted connection receives a distinct ephemeral handle while sharing the
-//! listening port on the wire. There is no retransmission queue, RTT
-//! estimation or window scaling; out-of-order segments are acknowledged
-//! (asking the peer to retransmit) but not reassembled.
+//! This module keeps the per-port connection table, a bounded retransmission
+//! queue with RTT/RTO estimation, minimal Reno-style congestion control,
+//! out-of-order reassembly, peer-window tracking, keepalive, `TIME_WAIT` and
+//! ICMP error delivery. Passive opens are kept by [`TcpListener`] (see
+//! `server.rs`); each accepted connection receives a distinct ephemeral handle
+//! while sharing the listening port on the wire.
 
-use alloc::collections::VecDeque;
+use alloc::vec;
 use alloc::vec::Vec;
-use core::cmp;
 
 use kernel_abi::Errno;
 use kernel_core::{KernelError, KernelResult};
@@ -20,28 +18,27 @@ use crate::addr::{Ipv4Addr, MacAddr};
 use crate::ipv4::{IPPROTO_TCP, IPV4_MIN_HEADER_LEN};
 use crate::netdev::NetDevice;
 use crate::tcp::{
-    TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN, TcpConnection, TcpEvent,
-    TcpHeader, TcpState,
+    TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN, TcpEvent, TcpHeader, TcpState,
 };
 
 use super::{EPHEMERAL_PORT_END, EPHEMERAL_PORT_START, NetStack};
 
+mod icmp_error;
 mod segment;
 mod server;
+mod state;
 
 pub use segment::tcp_checksum;
 pub(super) use server::TcpListener;
 pub use server::{TCP_DEFAULT_BACKLOG, TCP_MAX_BACKLOG, TcpAccepted};
 
-use segment::{build_tcp_segment, seq_after, seq_before, tcp_checksum_valid, tcp_mss_option};
+use segment::{build_tcp_segment, syn_options, tcp_checksum_valid, tcp_options};
+pub(super) use state::TcpConnectionState;
+use state::{KeepaliveConfig, KeepaliveOutcome, RetransmitOutcome, TCP_SEND_QUEUE_BYTES};
 
 /// Maximum payload bytes queued per TCP connection.
 pub const TCP_RX_QUEUE_BYTES: usize = 64 * 1024;
-/// Maximum advertised TCP receive window (no window scaling is negotiated).
-///
-/// The actual window advertised in each segment is the free space left in
-/// the receive queue, clamped to this value, so a slow reader applies
-/// backpressure instead of silently dropping in-order bytes.
+/// Maximum advertised TCP receive window (unscaled window field).
 pub const TCP_WINDOW: u16 = 65_535;
 /// First initial sequence number handed to active opens.
 pub const TCP_INITIAL_SEQ: u32 = 0x1234_5678;
@@ -49,143 +46,29 @@ pub const TCP_INITIAL_SEQ: u32 = 0x1234_5678;
 pub const TCP_DEFAULT_MSS: u16 = 536;
 /// Hard cap for one outgoing TCP payload on an Ethernet-sized MTU.
 pub const TCP_MAX_MSS: u16 = 1460;
+/// Maximum queued send bytes per connection before backpressure.
+pub const TCP_SEND_BUFFER_BYTES: usize = TCP_SEND_QUEUE_BYTES;
+/// Duration an active close stays in `TIME_WAIT`, in milliseconds.
+pub const TCP_TIME_WAIT_MS: u64 = 60_000;
 
 /// Increment applied to the initial sequence number of each new connection.
 const TCP_SEQ_STEP: u32 = 0x0001_0001;
 
-/// Bounded in-order receive buffer for one TCP connection.
-#[derive(Debug, Default)]
-struct TcpReceiveQueue {
-    data: VecDeque<u8>,
-}
-
-impl TcpReceiveQueue {
-    /// Enqueue as many bytes as fit and return how many were accepted.
-    fn push(&mut self, bytes: &[u8]) -> usize {
-        let free = TCP_RX_QUEUE_BYTES.saturating_sub(self.data.len());
-        let take = cmp::min(free, bytes.len());
-        self.data.extend(bytes[..take].iter().copied());
-        take
-    }
-
-    /// Free bytes available for in-order data.
-    fn free(&self) -> usize {
-        TCP_RX_QUEUE_BYTES.saturating_sub(self.data.len())
-    }
-
-    /// Receive window to advertise, bounded by the TCP window field.
-    fn advertised_window(&self) -> u16 {
-        cmp::min(self.free(), usize::from(TCP_WINDOW)) as u16
-    }
-
-    fn pop_into(&mut self, buf: &mut [u8]) -> Option<usize> {
-        if self.data.is_empty() {
-            return None;
-        }
-        let len = cmp::min(buf.len(), self.data.len());
-        for (slot, byte) in buf[..len].iter_mut().zip(self.data.drain(..len)) {
-            *slot = byte;
-        }
-        Some(len)
-    }
-
-    fn peek_into(&self, buf: &mut [u8]) -> Option<usize> {
-        if self.data.is_empty() {
-            return None;
-        }
-        let len = cmp::min(buf.len(), self.data.len());
-        for (slot, byte) in buf[..len].iter_mut().zip(self.data.iter().take(len)) {
-            *slot = *byte;
-        }
-        Some(len)
-    }
-
-    fn is_readable(&self) -> bool {
-        !self.data.is_empty()
-    }
-}
-
-/// Per-local-port TCP connection state.
-#[derive(Debug)]
-pub(super) struct TcpConnectionState {
-    /// Wire-side local port (the listener port for accepted connections).
-    local_port: u16,
-    remote: Option<(Ipv4Addr, u16)>,
-    state: TcpConnection,
-    snd_nxt: u32,
-    rcv_nxt: u32,
-    peer_mss: u16,
-    rx: TcpReceiveQueue,
-    eof: bool,
-    /// Last receive window advertised to the peer.
-    advertised_window: u16,
-    /// The application drained bytes and a window-update ACK is pending.
-    window_update: bool,
-}
-
-impl TcpConnectionState {
-    fn new(local_port: u16) -> Self {
-        Self {
-            local_port,
-            remote: None,
-            state: TcpConnection::new(),
-            snd_nxt: 0,
-            rcv_nxt: 0,
-            peer_mss: TCP_DEFAULT_MSS,
-            rx: TcpReceiveQueue::default(),
-            eof: false,
-            advertised_window: TCP_WINDOW,
-            window_update: false,
-        }
-    }
-
-    /// Receive window that reflects the current free queue space.
-    fn available_window(&self) -> u16 {
-        self.rx.advertised_window()
-    }
-
-    /// Queue in-order stream bytes, accepting only what fits in the receive
-    /// buffer. `rcv_nxt` advances by the accepted count so bytes that do not
-    /// fit are acknowledged later, never silently discarded.
-    fn ingest_payload(&mut self, seq: u32, payload: &[u8]) {
-        if payload.is_empty() {
-            return;
-        }
-        let end = seq.wrapping_add(payload.len() as u32);
-        let offset = if seq == self.rcv_nxt {
-            0
-        } else if seq_before(seq, self.rcv_nxt) && seq_after(end, self.rcv_nxt) {
-            self.rcv_nxt.wrapping_sub(seq) as usize
-        } else {
-            return;
-        };
-        if offset >= payload.len() {
-            return;
-        }
-        let accepted = self.rx.push(&payload[offset..]);
-        self.rcv_nxt = self.rcv_nxt.wrapping_add(accepted as u32);
-    }
-
-    /// Consume in-order payload and FIN from one segment, returning whether an
-    /// ACK is needed. Bytes that do not fit stay unacknowledged so the peer
-    /// retransmits them once the window reopens.
-    fn ingest_data_and_fin(&mut self, seq: u32, payload: &[u8], has_fin: bool) -> bool {
-        let mut ack_needed = false;
-        if !payload.is_empty() {
-            self.ingest_payload(seq, payload);
-            ack_needed = true;
-        }
-        if has_fin {
-            let fin_seq = seq.wrapping_add(payload.len() as u32);
-            if fin_seq == self.rcv_nxt && !self.eof {
-                self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-                self.eof = true;
-                let _ = self.state.on_event(TcpEvent::Fin);
-            }
-            ack_needed = true;
-        }
-        ack_needed
-    }
+/// Snapshot of one TCP connection for diagnostics (`/proc/net/tcp` future).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpConnectionInfo {
+    pub handle: u16,
+    pub local_port: u16,
+    pub remote: Option<(Ipv4Addr, u16)>,
+    pub state: TcpState,
+    pub snd_una: u32,
+    pub snd_nxt: u32,
+    pub rcv_nxt: u32,
+    pub peer_window: u32,
+    pub peer_mss: u16,
+    pub rx_queued: usize,
+    pub tx_queued: usize,
+    pub retransmits: u64,
 }
 
 impl<D: NetDevice> NetStack<D> {
@@ -233,6 +116,14 @@ impl<D: NetDevice> NetStack<D> {
         for listener in self.tcp_listeners.values_mut() {
             listener.remove_child(port);
         }
+    }
+
+    fn path_mss(&self) -> u16 {
+        self.device
+            .mtu()
+            .saturating_sub(IPV4_MIN_HEADER_LEN + crate::tcp::TCP_MIN_HEADER_LEN)
+            .min(usize::from(TCP_MAX_MSS))
+            .max(1) as u16
     }
 
     /// Perform an active open to `dst_ip:dst_port` and return the local port.
@@ -305,34 +196,27 @@ impl<D: NetDevice> NetStack<D> {
         mac: MacAddr,
     ) -> KernelResult<()> {
         let iss = self.allocate_iss();
+        let mss = self.receive_mss();
+        let path_mss = self.path_mss();
+        let now = self.now_ms;
         let Some(connection) = self.tcp_sockets.get_mut(&port) else {
             return Err(KernelError::InvalidArgument);
         };
         if connection.remote.is_some() || connection.state.state() != TcpState::Closed {
             return Err(KernelError::Abi(Errno::EISCONN));
         }
-        connection.remote = Some((dst_ip, dst_port));
-        connection.snd_nxt = iss.wrapping_add(1);
-        connection.rcv_nxt = 0;
-        connection.peer_mss = TCP_DEFAULT_MSS;
-        connection.eof = false;
-        connection.advertised_window = TCP_WINDOW;
-        connection.window_update = false;
-        connection.state = TcpConnection::new();
-        connection.state.on_event(TcpEvent::ActiveOpen)?;
-
-        let segment = build_tcp_segment(
-            self.config.ip,
-            dst_ip,
-            port,
-            dst_port,
+        connection.prepare_active(
+            (dst_ip, dst_port),
             iss,
-            0,
-            TCP_FLAG_SYN,
-            TCP_WINDOW,
-            &[],
+            syn_options(mss, Some(0)),
+            path_mss,
+            now,
         );
-        self.send_ipv4(mac, IPPROTO_TCP, dst_ip, &segment)
+        let frame = connection
+            .build_initial_syn(self.config.ip, now)
+            .ok_or(KernelError::InvalidArgument)?;
+        let tos = connection.tos;
+        self.send_ipv4_tos(mac, IPPROTO_TCP, dst_ip, &frame, tos)
     }
 
     /// State of the connection bound to `port`, or `Listen` for a listener.
@@ -350,14 +234,14 @@ impl<D: NetDevice> NetStack<D> {
             .and_then(|connection| connection.remote)
     }
 
-    /// Send up to one MSS of stream data on an established connection.
+    /// Send stream data, buffering up to the MSS-sized segments.
     ///
-    /// Returns the number of bytes accepted. The segment carries `PSH|ACK`
-    /// with the mandatory TCP checksum over the IPv4 pseudo-header. There is
-    /// no retransmission queue: an ARP miss returns `WouldBlock` before
-    /// `snd_nxt` advances.
+    /// Returns the number of bytes accepted into the send queue. Segments are
+    /// transmitted immediately as far as the peer window and congestion window
+    /// allow; bytes that do not fit remain queued for retransmission/window
+    /// updates. An ARP miss returns `WouldBlock` before accepting data.
     pub fn tcp_send(&mut self, port: u16, data: &[u8]) -> KernelResult<usize> {
-        let (local_port, remote, seq, ack, peer_mss, window) = {
+        let (remote, state, queued_error) = {
             let Some(connection) = self.tcp_sockets.get(&port) else {
                 return Err(KernelError::InvalidArgument);
             };
@@ -367,45 +251,36 @@ impl<D: NetDevice> NetStack<D> {
             let Some(remote) = connection.remote else {
                 return Err(KernelError::Abi(Errno::ENOTCONN));
             };
-            (
-                connection.local_port,
-                remote,
-                connection.snd_nxt,
-                connection.rcv_nxt,
-                connection.peer_mss,
-                connection.available_window(),
-            )
+            (remote, connection.state.state(), connection.error)
         };
+        if let Some(errno) = queued_error {
+            if let Some(connection) = self.tcp_sockets.get_mut(&port) {
+                let _ = connection.take_error();
+            }
+            return Err(KernelError::Abi(errno));
+        }
         if data.is_empty() {
             return Ok(0);
         }
-        let path_mss = self
-            .device
-            .mtu()
-            .saturating_sub(IPV4_MIN_HEADER_LEN + crate::tcp::TCP_MIN_HEADER_LEN)
-            .min(usize::from(TCP_MAX_MSS))
-            .max(1);
-        let mss = cmp::min(usize::from(peer_mss.max(1)), path_mss);
-        let len = cmp::min(data.len(), mss);
+        let _ = state;
         let mac = self.next_hop_mac(remote.0)?;
-        let segment = build_tcp_segment(
-            self.config.ip,
-            remote.0,
-            local_port,
-            remote.1,
-            seq,
-            ack,
-            TCP_FLAG_PSH | TCP_FLAG_ACK,
-            window,
-            &data[..len],
-        );
-        self.send_ipv4(mac, IPPROTO_TCP, remote.0, &segment)?;
-        if let Some(connection) = self.tcp_sockets.get_mut(&port) {
-            connection.snd_nxt = connection.snd_nxt.wrapping_add(len as u32);
-            connection.advertised_window = window;
-            connection.window_update = false;
+        let now = self.now_ms;
+        let (accepted, frames, tos) = {
+            let Some(connection) = self.tcp_sockets.get_mut(&port) else {
+                return Err(KernelError::InvalidArgument);
+            };
+            let mss = usize::from(connection.send_mss());
+            let accepted = connection.queue_data(data, mss);
+            if accepted == 0 {
+                return Err(KernelError::WouldBlock);
+            }
+            let frames = connection.flush_segments(self.config.ip, now);
+            (accepted, frames, connection.tos)
+        };
+        for frame in frames {
+            self.send_ipv4_tos(mac, IPPROTO_TCP, remote.0, &frame, tos)?;
         }
-        Ok(len)
+        Ok(accepted)
     }
 
     /// Copy received stream bytes for `port` without consuming them.
@@ -474,11 +349,12 @@ impl<D: NetDevice> NetStack<D> {
                     connection.snd_nxt,
                     connection.rcv_nxt,
                     connection.available_window(),
+                    connection.tos,
                 ))
             }) else {
                 continue;
             };
-            let (local_port, remote, snd_nxt, rcv_nxt, window) = state;
+            let (local_port, remote, snd_nxt, rcv_nxt, window, tos) = state;
             let Ok(mac) = self.next_hop_mac(remote.0) else {
                 continue;
             };
@@ -493,7 +369,9 @@ impl<D: NetDevice> NetStack<D> {
                 window,
                 &[],
             );
-            if self.send_ipv4(mac, IPPROTO_TCP, remote.0, &segment).is_ok()
+            if self
+                .send_ipv4_tos(mac, IPPROTO_TCP, remote.0, &segment, tos)
+                .is_ok()
                 && let Some(connection) = self.tcp_sockets.get_mut(&handle)
                 && connection.rcv_nxt == rcv_nxt
             {
@@ -501,6 +379,86 @@ impl<D: NetDevice> NetStack<D> {
                 connection.window_update = false;
             }
         }
+    }
+
+    /// Service retransmission, keepalive, `TIME_WAIT` and queued data timers.
+    ///
+    /// Returns `true` when a timer changed socket state or transmitted a
+    /// segment, so callers can wake waiters.
+    pub(super) fn flush_tcp_timers(&mut self) -> bool {
+        let now = self.now_ms;
+        let mut activity = false;
+        let handles: Vec<u16> = self.tcp_sockets.keys().copied().collect();
+        let mut due_handles = Vec::new();
+        for handle in handles {
+            let Some(connection) = self.tcp_sockets.get_mut(&handle) else {
+                continue;
+            };
+            if connection.expire_time_wait(now) {
+                activity = true;
+            }
+            if connection.remote.is_some() && connection.timer_maybe_due(now) {
+                due_handles.push(handle);
+            }
+        }
+        for handle in due_handles {
+            let Some((remote, tos)) = self
+                .tcp_sockets
+                .get(&handle)
+                .and_then(|connection| connection.remote.map(|remote| (remote, connection.tos)))
+            else {
+                continue;
+            };
+            let mac = match self.next_hop_mac(remote.0) {
+                Ok(mac) => mac,
+                Err(_) => {
+                    if let Some(connection) = self.tcp_sockets.get_mut(&handle)
+                        && connection.retransmission_expired(now)
+                    {
+                        connection.fail(Errno::ETIMEDOUT);
+                        activity = true;
+                    }
+                    continue;
+                }
+            };
+            let mut outbound: Vec<Vec<u8>> = Vec::new();
+            let mut state_changed = false;
+            if let Some(connection) = self.tcp_sockets.get_mut(&handle) {
+                let flushed = connection.flush_segments(self.config.ip, now);
+                if !flushed.is_empty() {
+                    outbound.extend(flushed);
+                } else {
+                    match connection.retransmit_if_due(self.config.ip, now) {
+                        RetransmitOutcome::Retransmit(frame) => outbound.push(frame),
+                        RetransmitOutcome::TimedOut => {
+                            connection.fail(Errno::ETIMEDOUT);
+                            state_changed = true;
+                        }
+                        RetransmitOutcome::None => {}
+                    }
+                }
+                if outbound.is_empty() && !state_changed {
+                    match connection.keepalive_tick(self.config.ip, now) {
+                        KeepaliveOutcome::Probe(frame) => outbound.push(frame),
+                        KeepaliveOutcome::TimedOut => {
+                            connection.fail(Errno::ETIMEDOUT);
+                            state_changed = true;
+                        }
+                        KeepaliveOutcome::None => {}
+                    }
+                }
+            }
+            if !outbound.is_empty() || state_changed {
+                activity = true;
+            }
+            for frame in outbound {
+                let _ = self.send_ipv4_tos(mac, IPPROTO_TCP, remote.0, &frame, tos);
+            }
+        }
+        if self.service_listener_timers(now) {
+            activity = true;
+        }
+        activity
     }
 
     /// Whether the peer sent FIN (or the connection was reset).
@@ -519,18 +477,100 @@ impl<D: NetDevice> NetStack<D> {
 
     /// Whether a segment can be sent right now.
     pub fn tcp_writable(&self, port: u16) -> bool {
-        self.tcp_sockets
-            .get(&port)
-            .is_some_and(|connection| connection.state.state() == TcpState::Established)
+        self.tcp_sockets.get(&port).is_some_and(|connection| {
+            connection.state.state() == TcpState::Established
+                && connection.send_queue_bytes < connection.send_buffer_limit
+        })
     }
 
-    /// Best-effort active close: sends FIN|ACK from `Established`/`CloseWait`.
-    ///
-    /// There are no timers, so the entry stays allocated in `FinWait1`,
-    /// `LastAck` (or later) until the caller releases the handle with
-    /// [`tcp_unbind`](Self::tcp_unbind).
+    /// Take and clear the asynchronous socket error (for `SO_ERROR`/I/O).
+    pub fn tcp_take_error(&mut self, port: u16) -> Option<Errno> {
+        self.tcp_sockets
+            .get_mut(&port)
+            .and_then(TcpConnectionState::take_error)
+    }
+
+    /// Peek the asynchronous socket error without clearing it.
+    pub fn tcp_error(&self, port: u16) -> Option<Errno> {
+        self.tcp_sockets
+            .get(&port)
+            .and_then(|connection| connection.error)
+    }
+
+    /// Configure keepalive timers for a connection.
+    pub fn tcp_set_keepalive(&mut self, port: u16, idle_ms: u64, interval_ms: u64, count: u32) {
+        let now = self.now_ms;
+        if let Some(connection) = self.tcp_sockets.get_mut(&port) {
+            connection.set_keepalive(
+                Some(KeepaliveConfig {
+                    idle_ms: idle_ms.max(1),
+                    interval_ms: interval_ms.max(1),
+                    count: count.max(1),
+                }),
+                now,
+            );
+        }
+    }
+
+    /// Disable keepalive timers for a connection.
+    pub fn tcp_clear_keepalive(&mut self, port: u16) {
+        let now = self.now_ms;
+        if let Some(connection) = self.tcp_sockets.get_mut(&port) {
+            connection.set_keepalive(None, now);
+        }
+    }
+
+    /// Limit the buffered send bytes for a connection (socket buffer option).
+    pub fn tcp_set_send_buffer(&mut self, port: u16, bytes: usize) {
+        if let Some(connection) = self.tcp_sockets.get_mut(&port) {
+            connection.set_send_buffer(bytes);
+        }
+    }
+
+    /// Limit the receive buffer/window for a connection (`SO_RCVBUF`).
+    pub fn tcp_set_recv_buffer(&mut self, port: u16, bytes: usize) {
+        if let Some(connection) = self.tcp_sockets.get_mut(&port) {
+            connection.set_recv_buffer(bytes);
+        }
+    }
+
+    /// Set the IPv4 TOS byte used for segments of `port`.
+    pub fn tcp_set_tos(&mut self, port: u16, tos: u8) {
+        if let Some(connection) = self.tcp_sockets.get_mut(&port) {
+            connection.tos = tos;
+        }
+    }
+
+    /// Snapshot of all TCP connections, including listeners.
+    pub fn tcp_connections(&self) -> Vec<TcpConnectionInfo> {
+        let mut entries = Vec::new();
+        for (handle, connection) in &self.tcp_sockets {
+            let retransmits = connection
+                .send_queue
+                .iter()
+                .map(|segment| u64::from(segment.retransmits))
+                .sum();
+            entries.push(TcpConnectionInfo {
+                handle: *handle,
+                local_port: connection.local_port,
+                remote: connection.remote,
+                state: connection.state.state(),
+                snd_una: connection.snd_una,
+                snd_nxt: connection.snd_nxt,
+                rcv_nxt: connection.rcv_nxt,
+                peer_window: connection.peer_window,
+                peer_mss: connection.peer_mss,
+                rx_queued: TCP_RX_QUEUE_BYTES - connection.rx.free(),
+                tx_queued: connection.send_queue_bytes,
+                retransmits,
+            });
+        }
+        entries
+    }
+
+    /// Best-effort active close: queues FIN|ACK after pending data.
     pub fn tcp_close(&mut self, port: u16) -> KernelResult<()> {
-        let (local_port, remote, seq, ack, window) = {
+        let (remote, state, tos) = {
             let Some(connection) = self.tcp_sockets.get(&port) else {
                 return Err(KernelError::InvalidArgument);
             };
@@ -541,32 +581,21 @@ impl<D: NetDevice> NetStack<D> {
             let Some(remote) = connection.remote else {
                 return Err(KernelError::Abi(Errno::ENOTCONN));
             };
-            (
-                connection.local_port,
-                remote,
-                connection.snd_nxt,
-                connection.rcv_nxt,
-                connection.available_window(),
-            )
+            (remote, state, connection.tos)
         };
         let mac = self.next_hop_mac(remote.0)?;
-        let segment = build_tcp_segment(
-            self.config.ip,
-            remote.0,
-            local_port,
-            remote.1,
-            seq,
-            ack,
-            TCP_FLAG_FIN | TCP_FLAG_ACK,
-            window,
-            &[],
-        );
-        self.send_ipv4(mac, IPPROTO_TCP, remote.0, &segment)?;
-        if let Some(connection) = self.tcp_sockets.get_mut(&port) {
-            connection.snd_nxt = connection.snd_nxt.wrapping_add(1);
-            connection.advertised_window = window;
-            connection.window_update = false;
+        let now = self.now_ms;
+        let frames = {
+            let Some(connection) = self.tcp_sockets.get_mut(&port) else {
+                return Err(KernelError::InvalidArgument);
+            };
+            let _ = state;
+            connection.queue_fin();
             connection.state.on_event(TcpEvent::Close)?;
+            connection.flush_segments(self.config.ip, now)
+        };
+        for frame in frames {
+            self.send_ipv4_tos(mac, IPPROTO_TCP, remote.0, &frame, tos)?;
         }
         Ok(())
     }
@@ -585,22 +614,27 @@ impl<D: NetDevice> NetStack<D> {
             return;
         };
         let local_port = header.dst_port;
-        let reply = if self.tcp_listeners.contains_key(&local_port) {
+        let replies = if self.tcp_listeners.contains_key(&local_port) {
             let Some(mut listener) = self.tcp_listeners.remove(&local_port) else {
                 return;
             };
-            let reply = self.handle_listener_segment(&mut listener, src, segment, &header, payload);
+            let replies =
+                self.handle_listener_segment(&mut listener, src, segment, &header, payload);
             self.tcp_listeners.insert(local_port, listener);
-            reply
+            replies
         } else {
             self.process_connection(local_port, src, segment, &header, payload)
         };
-        if let Some(reply) = reply {
-            let _ = self.send_ipv4(eth_src, IPPROTO_TCP, src, &reply);
+        let tos = self
+            .tcp_sockets
+            .get(&local_port)
+            .map_or(0, |connection| connection.tos);
+        for reply in replies {
+            let _ = self.send_ipv4_tos(eth_src, IPPROTO_TCP, src, &reply, tos);
         }
     }
 
-    /// Apply one incoming segment to `handle` and return an optional reply.
+    /// Apply one incoming segment to `handle` and return replies.
     ///
     /// Used for both active connections (keyed by local port) and accepted
     /// server connections (keyed by their ephemeral handle).
@@ -611,76 +645,111 @@ impl<D: NetDevice> NetStack<D> {
         segment: &[u8],
         header: &TcpHeader,
         payload: &[u8],
-    ) -> Option<Vec<u8>> {
+    ) -> Vec<Vec<u8>> {
         let local_ip = self.config.ip;
-        let connection = self.tcp_sockets.get_mut(&handle)?;
-        let (remote_ip, remote_port) = connection.remote?;
+        let now = self.now_ms;
+        let Some(connection) = self.tcp_sockets.get_mut(&handle) else {
+            return Vec::new();
+        };
+        let Some((remote_ip, remote_port)) = connection.remote else {
+            return Vec::new();
+        };
         if src != remote_ip || header.src_port != remote_port {
-            return None;
+            return Vec::new();
         }
         let local_port = connection.local_port;
+        let state_before = connection.state.state();
 
         if header.has_flag(TCP_FLAG_RST) {
-            let _ = connection.state.on_event(TcpEvent::Rst);
-            connection.eof = true;
-            return None;
+            if state_before == TcpState::SynSent
+                && header.has_flag(TCP_FLAG_ACK)
+                && header.ack != connection.snd_nxt
+            {
+                return Vec::new();
+            }
+            let error = if state_before == TcpState::SynSent {
+                Errno::ECONNREFUSED
+            } else {
+                Errno::ECONNRESET
+            };
+            connection.fail(error);
+            return Vec::new();
         }
 
-        match connection.state.state() {
-            TcpState::SynSent => {
-                if header.has_flag(TCP_FLAG_SYN) && header.has_flag(TCP_FLAG_ACK) {
-                    if header.ack != connection.snd_nxt {
-                        return None;
-                    }
-                    connection.rcv_nxt = header.seq.wrapping_add(1);
-                    connection.peer_mss =
-                        tcp_mss_option(segment, header).unwrap_or(TCP_DEFAULT_MSS);
-                    let _ = connection.state.on_event(TcpEvent::SynAck);
-                    let window = connection.available_window();
-                    connection.advertised_window = window;
-                    connection.window_update = false;
-                    Some(build_tcp_segment(
-                        local_ip,
-                        src,
-                        local_port,
-                        remote_port,
-                        connection.snd_nxt,
-                        connection.rcv_nxt,
-                        TCP_FLAG_ACK,
-                        window,
-                        &[],
-                    ))
-                } else {
-                    None
-                }
+        if state_before == TcpState::SynSent {
+            if !(header.has_flag(TCP_FLAG_SYN) && header.has_flag(TCP_FLAG_ACK)) {
+                return Vec::new();
             }
-            TcpState::Established => connection
-                .ingest_data_and_fin(header.seq, payload, header.has_flag(TCP_FLAG_FIN))
-                .then(|| Self::connection_ack(connection, local_ip, src, remote_port)),
+            if header.ack != connection.snd_nxt {
+                return Vec::new();
+            }
+            let options = tcp_options(segment, header);
+            connection.peer_mss = options.mss.unwrap_or(TCP_DEFAULT_MSS);
+            connection.peer_scale = options.window_scale.unwrap_or(0);
+            connection.rcv_nxt = header.seq.wrapping_add(1);
+            connection.complete_handshake(header.ack, header.window, now);
+            let _ = connection.state.on_event(TcpEvent::SynAck);
+            let reply = Self::connection_ack(connection, local_ip, src, remote_port);
+            return vec![reply];
+        }
+
+        if matches!(
+            state_before,
+            TcpState::Closed | TcpState::Listen | TcpState::SynRecv
+        ) {
+            return Vec::new();
+        }
+
+        let mut replies = Vec::new();
+        let mut fast_retransmit = false;
+        let mut ack_matches = false;
+        if header.has_flag(TCP_FLAG_ACK) {
+            ack_matches = header.ack == connection.snd_nxt;
+            let outcome = connection.process_ack(header.ack, header.window, now);
+            fast_retransmit = outcome.fast_retransmit;
+        }
+
+        match state_before {
             TcpState::FinWait1 => {
-                if header.has_flag(TCP_FLAG_ACK) && header.ack == connection.snd_nxt {
+                if header.has_flag(TCP_FLAG_ACK) && ack_matches {
                     let _ = connection.state.on_event(TcpEvent::Ack);
                 }
-                connection
-                    .ingest_data_and_fin(header.seq, payload, header.has_flag(TCP_FLAG_FIN))
-                    .then(|| Self::connection_ack(connection, local_ip, src, remote_port))
             }
-            TcpState::FinWait2 | TcpState::Closing | TcpState::CloseWait => {
-                if header.has_flag(TCP_FLAG_ACK) && header.ack == connection.snd_nxt {
+            TcpState::FinWait2 => {}
+            TcpState::Closing => {
+                if header.has_flag(TCP_FLAG_ACK) && ack_matches {
                     let _ = connection.state.on_event(TcpEvent::Ack);
+                    if connection.state.state() == TcpState::TimeWait {
+                        connection.time_wait_deadline = Some(now.saturating_add(TCP_TIME_WAIT_MS));
+                    }
                 }
-                connection
-                    .ingest_data_and_fin(header.seq, payload, header.has_flag(TCP_FLAG_FIN))
-                    .then(|| Self::connection_ack(connection, local_ip, src, remote_port))
             }
             TcpState::LastAck => {
-                if header.has_flag(TCP_FLAG_ACK) && header.ack == connection.snd_nxt {
+                if header.has_flag(TCP_FLAG_ACK) && ack_matches {
                     let _ = connection.state.on_event(TcpEvent::Ack);
                 }
-                None
             }
-            TcpState::Closed | TcpState::Listen | TcpState::SynRecv | TcpState::TimeWait => None,
+            TcpState::TimeWait => {}
+            _ => {}
         }
+
+        let mut ack_needed = false;
+        if !payload.is_empty() || header.has_flag(TCP_FLAG_FIN) {
+            ack_needed =
+                connection.ingest_segment(header.seq, payload, header.has_flag(TCP_FLAG_FIN), now);
+        }
+        if ack_needed {
+            replies.push(Self::connection_ack(connection, local_ip, src, remote_port));
+        }
+        if fast_retransmit && let Some(frame) = connection.fast_retransmit(local_ip, now) {
+            replies.push(frame);
+        }
+        if header.has_flag(TCP_FLAG_ACK) {
+            let frames = connection.flush_segments(local_ip, now);
+            replies.extend(frames);
+        }
+        let _ = local_port;
+        replies
     }
 
     /// Build an ACK carrying the current `rcv_nxt` and receive window.

@@ -1,10 +1,11 @@
 //! DHCP client message codec and state machine (RFC 2131/2132).
 //!
-//! Pure logic: no sockets, timers, retransmission or interface changes. The
-//! caller sends the encoded DISCOVER/REQUEST datagrams over UDP (ports 68 ->
-//! 67), feeds replies to [`DhcpClient::on_packet`] and applies the resulting
+//! Pure logic: no sockets or interface changes. The caller sends the encoded
+//! DISCOVER/REQUEST/RENEW/REBIND datagrams over UDP (ports 68 -> 67), feeds
+//! replies to [`DhcpClient::on_packet`] and applies the resulting
 //! [`DhcpLease`] to its configuration. The codec keeps the first router and
-//! DNS server; multiple addresses are ignored.
+//! DNS server; multiple addresses are ignored. Renewal/rebinding state and
+//! T1/T2 timer helpers live here so `kernel` only drives deadlines.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -38,6 +39,8 @@ pub const DHCP_OPTION_REQUESTED_IP: u8 = 50;
 pub const DHCP_OPTION_LEASE_TIME: u8 = 51;
 pub const DHCP_OPTION_MESSAGE_TYPE: u8 = 53;
 pub const DHCP_OPTION_SERVER_ID: u8 = 54;
+pub const DHCP_OPTION_T1: u8 = 58;
+pub const DHCP_OPTION_T2: u8 = 59;
 
 const DHCP_CHADDR_OFFSET: usize = 28;
 const DHCP_CHADDR_LEN: usize = 16;
@@ -157,6 +160,8 @@ pub struct DhcpOptions {
     pub router: Option<Ipv4Addr>,
     pub dns: Option<Ipv4Addr>,
     pub lease_time: Option<u32>,
+    pub t1: Option<u32>,
+    pub t2: Option<u32>,
 }
 
 impl DhcpOptions {
@@ -214,12 +219,16 @@ impl DhcpOptions {
                         options.dns.get_or_insert(address);
                     }
                 }
-                DHCP_OPTION_LEASE_TIME => {
+                DHCP_OPTION_LEASE_TIME | DHCP_OPTION_T1 | DHCP_OPTION_T2 => {
                     if len != 4 {
                         return Err(KernelError::Corrupted);
                     }
-                    options.lease_time =
-                        Some(u32::from_be_bytes([value[0], value[1], value[2], value[3]]));
+                    let seconds = u32::from_be_bytes([value[0], value[1], value[2], value[3]]);
+                    match code {
+                        DHCP_OPTION_LEASE_TIME => options.lease_time = Some(seconds),
+                        DHCP_OPTION_T1 => options.t1 = Some(seconds),
+                        _ => options.t2 = Some(seconds),
+                    }
                 }
                 _ => {}
             }
@@ -241,6 +250,8 @@ impl DhcpOptions {
             self.router.is_some(),
             self.dns.is_some(),
             self.lease_time.is_some(),
+            self.t1.is_some(),
+            self.t2.is_some(),
         ] {
             if present {
                 len += 6;
@@ -276,11 +287,17 @@ impl DhcpOptions {
         if let Some(address) = self.dns {
             offset += write_address_option(&mut buf[offset..], DHCP_OPTION_DNS, address);
         }
-        if let Some(lease) = self.lease_time {
-            buf[offset] = DHCP_OPTION_LEASE_TIME;
-            buf[offset + 1] = 4;
-            buf[offset + 2..offset + 6].copy_from_slice(&lease.to_be_bytes());
-            offset += 6;
+        for (code, seconds) in [
+            (DHCP_OPTION_LEASE_TIME, self.lease_time),
+            (DHCP_OPTION_T1, self.t1),
+            (DHCP_OPTION_T2, self.t2),
+        ] {
+            if let Some(seconds) = seconds {
+                buf[offset] = code;
+                buf[offset + 1] = 4;
+                buf[offset + 2..offset + 6].copy_from_slice(&seconds.to_be_bytes());
+                offset += 6;
+            }
         }
         buf[offset] = DHCP_OPTION_END;
         offset += 1;
@@ -354,6 +371,21 @@ impl DhcpMessage {
         message
     }
 
+    /// Build a renewal REQUEST for `ciaddr` (unicast to the server).
+    pub fn renew(xid: u32, mac: MacAddr, ciaddr: Ipv4Addr) -> Self {
+        let mut message = Self::request_base(xid, mac, DhcpMessageType::Request);
+        message.header.ciaddr = ciaddr;
+        message.header.flags = 0;
+        message
+    }
+
+    /// Build a rebinding REQUEST for `ciaddr` (broadcast to any server).
+    pub fn rebind(xid: u32, mac: MacAddr, ciaddr: Ipv4Addr) -> Self {
+        let mut message = Self::request_base(xid, mac, DhcpMessageType::Request);
+        message.header.ciaddr = ciaddr;
+        message
+    }
+
     fn request_base(xid: u32, mac: MacAddr, message_type: DhcpMessageType) -> Self {
         let mut header = DhcpHeader {
             op: DHCP_BOOTREQUEST,
@@ -374,13 +406,23 @@ impl DhcpMessage {
     }
 }
 
-/// DHCP client states covered by this core (no renewal/rebinding timers).
+/// DHCP client states (RFC 2131, including renewal and rebinding).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DhcpClientState {
     Init,
     Selecting,
     Requesting,
     Bound,
+    Renewing,
+    Rebinding,
+}
+
+/// Timer values derived from a lease (seconds from acquisition).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DhcpTimers {
+    pub t1_secs: u32,
+    pub t2_secs: u32,
+    pub lease_secs: u32,
 }
 
 /// Address and options assigned by the server.
@@ -416,6 +458,8 @@ pub struct DhcpClient {
     offered_ip: Option<Ipv4Addr>,
     server_id: Option<Ipv4Addr>,
     lease: Option<DhcpLease>,
+    t1: Option<u32>,
+    t2: Option<u32>,
 }
 
 impl DhcpClient {
@@ -427,6 +471,8 @@ impl DhcpClient {
             offered_ip: None,
             server_id: None,
             lease: None,
+            t1: None,
+            t2: None,
         }
     }
 
@@ -458,7 +504,61 @@ impl DhcpClient {
         self.offered_ip = None;
         self.server_id = None;
         self.lease = None;
+        self.t1 = None;
+        self.t2 = None;
         Ok(payload)
+    }
+
+    /// Build a renewal REQUEST from `Bound` using `ciaddr` = leased IP.
+    ///
+    /// The caller sends the payload unicast to the DHCP server and switches
+    /// its timer to T1/T2 renewal handling.
+    pub fn renew(&mut self, xid: u32) -> KernelResult<Vec<u8>> {
+        if self.state != DhcpClientState::Bound {
+            return Err(KernelError::InvalidArgument);
+        }
+        let Some(lease) = self.lease else {
+            return Err(KernelError::InvalidArgument);
+        };
+        let payload = DhcpMessage::renew(xid, self.mac, lease.ip).encode()?;
+        self.xid = xid;
+        self.state = DhcpClientState::Renewing;
+        Ok(payload)
+    }
+
+    /// Build a rebinding REQUEST (broadcast) from `Bound` or `Renewing`.
+    pub fn rebind(&mut self, xid: u32) -> KernelResult<Vec<u8>> {
+        let Some(lease) = self.lease else {
+            return Err(KernelError::InvalidArgument);
+        };
+        if !matches!(
+            self.state,
+            DhcpClientState::Bound | DhcpClientState::Renewing | DhcpClientState::Rebinding
+        ) {
+            return Err(KernelError::InvalidArgument);
+        }
+        let payload = DhcpMessage::rebind(xid, self.mac, lease.ip).encode()?;
+        self.xid = xid;
+        self.state = DhcpClientState::Rebinding;
+        Ok(payload)
+    }
+
+    /// T1/T2/lease timers derived from the current lease and options 58/59.
+    pub fn timers(&self) -> Option<DhcpTimers> {
+        let lease = self.lease?;
+        let lease_secs = lease.lease_time?;
+        if lease_secs == 0 {
+            return None;
+        }
+        let default_t1 = lease_secs / 2;
+        let default_t2 = lease_secs.saturating_mul(7) / 8;
+        let t1 = self.t1.unwrap_or(default_t1).min(lease_secs);
+        let t2 = self.t2.unwrap_or(default_t2).clamp(t1, lease_secs.max(t1));
+        Some(DhcpTimers {
+            t1_secs: t1,
+            t2_secs: t2,
+            lease_secs,
+        })
     }
 
     /// Build the REQUEST payload after an OFFER.
@@ -527,6 +627,8 @@ impl DhcpClient {
                     lease_time: message.options.lease_time,
                     server_id: message.options.server_id.or(self.server_id),
                 });
+                self.t1 = message.options.t1;
+                self.t2 = message.options.t2;
                 self.state = DhcpClientState::Bound;
                 Ok(DhcpEvent::Ack)
             }
@@ -543,6 +645,70 @@ impl DhcpClient {
                 self.offered_ip = None;
                 self.server_id = None;
                 self.lease = None;
+                self.t1 = None;
+                self.t2 = None;
+                Ok(DhcpEvent::Nak)
+            }
+            (
+                DhcpClientState::Renewing | DhcpClientState::Rebinding,
+                Some(DhcpMessageType::Ack),
+            ) => {
+                if self.state == DhcpClientState::Renewing
+                    && let Some(expected) = self.server_id
+                    && message
+                        .options
+                        .server_id
+                        .is_some_and(|server| server != expected)
+                {
+                    return Ok(DhcpEvent::Ignored);
+                }
+                let Some(old) = self.lease else {
+                    return Ok(DhcpEvent::Ignored);
+                };
+                let ip = if message.header.yiaddr.is_unspecified() {
+                    old.ip
+                } else {
+                    message.header.yiaddr
+                };
+                self.lease = Some(DhcpLease {
+                    ip,
+                    subnet_mask: message.options.subnet_mask.or(old.subnet_mask),
+                    router: message.options.router.or(old.router),
+                    dns: message.options.dns.or(old.dns),
+                    lease_time: message.options.lease_time.or(old.lease_time),
+                    server_id: message.options.server_id.or(old.server_id),
+                });
+                if let Some(server) = message.options.server_id {
+                    self.server_id = Some(server);
+                }
+                if message.options.t1.is_some() {
+                    self.t1 = message.options.t1;
+                }
+                if message.options.t2.is_some() {
+                    self.t2 = message.options.t2;
+                }
+                self.state = DhcpClientState::Bound;
+                Ok(DhcpEvent::Ack)
+            }
+            (
+                DhcpClientState::Renewing | DhcpClientState::Rebinding,
+                Some(DhcpMessageType::Nak),
+            ) => {
+                if self.state == DhcpClientState::Renewing
+                    && let Some(expected) = self.server_id
+                    && message
+                        .options
+                        .server_id
+                        .is_some_and(|server| server != expected)
+                {
+                    return Ok(DhcpEvent::Ignored);
+                }
+                self.state = DhcpClientState::Init;
+                self.offered_ip = None;
+                self.server_id = None;
+                self.lease = None;
+                self.t1 = None;
+                self.t2 = None;
                 Ok(DhcpEvent::Nak)
             }
             _ => Ok(DhcpEvent::Ignored),

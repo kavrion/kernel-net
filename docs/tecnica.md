@@ -1,17 +1,18 @@
 # kernel-net — documentación técnica
 
-**Versión:** 0.8 · **Estado:** pila IPv4 mínima con ARP, ICMP echo, UDP y TCP
-cliente/servidor pasivo con ventana de recepción dinámica según el hueco de la
-cola RX (máximo `TCP_WINDOW`, sin window scaling), ACK parcial y actualizaciones
-de ventana al drenar, `AF_UNIX` stream/datagram/seqpacket con credenciales,
+**Versión:** 0.9 · **Estado:** pila IPv4 con ARP (reloj real/reintentos), ICMP
+echo y errores, UDP y TCP cliente/servidor fiable (retransmisión/RTO, OOO,
+ventana de recepción dinámica y respeto/`window scale` del peer, congestión
+mínima, keepalive, `TIME_WAIT`, cola de envío) y actualizaciones de ventana al
+drenar, `AF_UNIX` stream/datagram/seqpacket con credenciales,
 grupos suplementarios y derechos por segmento o mensaje, ICMP ping/raw
 (`SOCK_DGRAM`/`SOCK_RAW`), loopback local, netlink con grupos/cola/envío
 usuario-usuario, `NETLINK_ROUTE` de laboratorio con inventario
 loopback/Ethernet, dumps GETLINK/GETADDR/GETROUTE/GETNEIGH, mutaciones
 NEW/SET de enlace y NEW/DEL de dirección/ruta/vecino, ACK/DONE, multicast de
 enlaces/direcciones/rutas/vecinos y tolerancia a padding final como Linux,
-`NETLINK_GENERIC` mínimo (solo controlador) y un núcleo de cliente DHCP; 203
-tests de host (134 unitarios y 69 de integración).
+`NETLINK_GENERIC` mínimo (solo controlador) y un cliente DHCP con
+renovación/rebinding; 220 tests de host (134 unitarios y 86 de integración).
 
 Este archivo es el índice de la documentación técnica. El contenido de diseño
 vive en `docs/tecnica/`, una página por tema; cada página conserva la

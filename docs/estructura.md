@@ -23,10 +23,12 @@ kernel-net/
 │   ├── stack.rs          # NetStack: ARP, IPv4, ICMP, loopback, UDP y demux TCP
 │   ├── stack/
 │   │   ├── icmp.rs       # tabla de sockets ICMP ping/raw, entrega y colas acotadas
-│   │   ├── tcp.rs        # estado por conexión, handshake, datos y cierre
+│   │   ├── tcp.rs        # estado por conexión, demux, handshake, cierre y errores
 │   │   └── tcp/
-│   │       ├── segment.rs # constructores, MSS, checksum y secuencias
-│   │       └── server.rs  # listeners, SYN_RECV, backlogs y handles
+│   │       ├── segment.rs # constructores, MSS/window scale, checksum y secuencias
+│   │       ├── server.rs  # listeners, SYN_RECV, SYN|ACK, backlogs y handles
+│   │       ├── icmp_error.rs # ICMP unreachable/time exceeded a TCP/UDP
+│   │       └── state/     # mod.rs (conexión), receive.rs (OOO), send.rs (RTO/cwnd/keepalive)
 │   ├── socket.rs         # trait Socket y SocketTable
 │   ├── netdev.rs         # trait NetDevice y flags
 │   ├── loopback.rs       # LoopbackDevice
@@ -67,7 +69,8 @@ kernel-net/
 │   ├── tcp_stack.rs      # handshake, datos, FIN/RST y checksum TCP
 │   ├── tcp_stream.rs     # flujo > 64 KiB, ventana dinámica y ACK de actualización
 │   ├── tcp_server.rs     # listen/accept, SYN_RECV, datos, FIN/RST y backlog
-│   └── dhcp.rs           # códec, opciones y estados DISCOVER/OFFER/REQUEST/ACK
+│   ├── tcp_reliable.rs   # retransmisión, OOO, ventanas, cierre, RST, keepalive, ICMP
+│   └── dhcp.rs           # códec, opciones, estados y renovación/rebinding
 └── docs/
     ├── README.md         # índice y estado
     ├── 01-proposito.md ... 06-licencia-y-referencias.md  # páginas del README raíz
@@ -101,12 +104,16 @@ helpers propios y no necesita red.
 | `src/icmp.rs` | Cabecera ICMP echo (`IcmpHeader`), `build_echo`, `refresh_checksum` y `prepare_ping_message` |
 | `src/udp.rs` | Cabecera UDP de 8 bytes y validación de longitud |
 | `src/tcp.rs` | Cabecera TCP, estados/eventos y `TcpConnection` |
-| `src/dhcp.rs` | Cabecera BOOTP/DHCP, opciones, builders DISCOVER/REQUEST y máquina de estados del cliente |
-| `src/stack.rs` | `NetStack<D>`: configuración, `poll`, resolución ARP, entrega local de loopback/IP propia, despacho ICMP, colas UDP, puertos y despacho TCP activo/pasivo |
+| `src/dhcp.rs` | Cabecera BOOTP/DHCP, opciones (incl. 58/59), builders DISCOVER/REQUEST/RENEW/REBIND, estados Bound/Renewing/Rebinding y timers |
+| `src/stack.rs` | `NetStack<D>`: configuración mutable, reloj real/`poll_at`, ARP con reintentos, entrega local, despacho ICMP/UDP/TCP, temporizadores, contadores y snapshot |
 | `src/stack/icmp.rs` | `IcmpKind`, tabla `IcmpSockets`, bind de id/IP, envío ping/raw, recepción con cabecera IP o sin ella, colas de 16 mensajes/64 KiB y `handle_icmp` |
-| `src/stack/tcp.rs` | `TcpConnectionState` por conexión, ISN/MSS, cola RX acotada, ventana anunciada según hueco libre, ACK parcial, ACK de actualización de ventana (`flush_tcp_window_updates` desde `poll`), FIN/RST y despacho |
-| `src/stack/tcp/segment.rs` | Constructores de segmento, opción MSS, checksum con pseudo-cabecera y comparación de secuencias |
-| `src/stack/tcp/server.rs` | `TcpListener`, `SYN_RECEIVED`, colas de pendientes/aceptadas y handles efímeros |
+| `src/stack/tcp.rs` | API TCP de `NetStack` (`tcp_alloc`/`bind`/`connect`/`send`/`recv`/`peek`/`close`, opciones/errores), demux, handshake, `TIME_WAIT`, transmisión/reintentos, flush de ventana y despacho |
+| `src/stack/tcp/state/mod.rs` | `TcpConnectionState`: campos, `prepare_active/passive`, ingestión con OOO, FIN, error/timeout, `TIME_WAIT` |
+| `src/stack/tcp/state/receive.rs` | Cola RX acotada con reserva OOO, ventana anunciada y drenaje |
+| `src/stack/tcp/state/send.rs` | Cola de envío/retransmisión, RTT/RTO, congestión, ventana del peer, keepalive |
+| `src/stack/tcp/segment.rs` | Constructores de segmento, opciones MSS/window scale, checksum con pseudo-cabecera y comparación de secuencias |
+| `src/stack/tcp/icmp_error.rs` | Errores ICMP type 3/11 entregados a conexiones TCP y sockets UDP |
+| `src/stack/tcp/server.rs` | `TcpListener`, `SYN_RECEIVED`, opciones de `SYN|ACK`, retransmisión, colas de pendientes/aceptadas y handles efímeros |
 | `src/socket.rs` | Trait `Socket`, `SocketAddr` y tabla de descriptores |
 | `src/netdev.rs` | Trait `NetDevice` y `NetdevFlags` |
 | `src/loopback.rs` | Implementación en memoria de `NetDevice` |
@@ -140,7 +147,8 @@ helpers propios y no necesita red.
 | `tests/tcp_stack.rs` | Integración del cliente TCP: handshake, datos, MSS, FIN/RST y checksum |
 | `tests/tcp_stream.rs` | Integración de recepción >64 KiB: llena la cola, comprueba ventana 0, bytes fuera de ventana sin ACK, actualización de ventana al drenar, `tcp_peek` sin consumir y datos en `FinWait1` |
 | `tests/tcp_server.rs` | Integración del servidor TCP: listen/accept, SYN_RECV, datos, FIN/RST, backlog y handles |
-| `tests/dhcp.rs` | Integración del códec/estado DHCP: opciones, cotas, OFFER/REQUEST/ACK/NAK y transiciones |
+| `tests/tcp_reliable.rs` | Retransmisión SYN/datos/FIN, RTO/backoff/timeout, ventana del peer/cero, OOO, `TIME_WAIT`, `RST`, keepalive, ICMP unreachable, window scale y fast retransmit |
+| `tests/dhcp.rs` | Integración del códec/estado DHCP: opciones, cotas, OFFER/REQUEST/ACK/NAK, renew/rebind y timers |
 | `README.md` | Índice del repositorio y enlaces a `docs/` |
 | `docs/README.md` | Índice y estado |
 | `docs/tecnica.md` | Índice de la documentación técnica: tabla de páginas y regla de lectura |
@@ -259,12 +267,15 @@ que declara y reexporta.
   `unix.rs`, 2 en `unix/addr_tests.rs`, 9 en `unix/seqpacket.rs`, 4 en
   `unix/groups_tests.rs` y 4 en `icmp.rs`).
 - **Integración de la pila**: en `tests/` (`stack.rs`, `stack_icmp.rs`,
-  `stack_ipv4.rs`, `tcp_stack.rs`, `tcp_server.rs`) con `tests/support/mod.rs`
-  como `NetDevice` fake, más `tests/dhcp.rs` sin red (66 tests; 200 en total).
+  `stack_ipv4.rs`, `tcp_stack.rs`, `tcp_stream.rs`, `tcp_server.rs`,
+  `tcp_reliable.rs`) con `tests/support/mod.rs` como `NetDevice` fake, más
+  `tests/dhcp.rs` sin red (86 tests; 220 en total).
   No requieren red real.
 - **Fuzzing de parsers**: en la infraestructura de tests del workspace, no como
   código de producción en `src/`.
 - Los tests pueden usar `unwrap()`/`expect()`; el código no-test no.
+- Temporizadores TCP/ARP se dirigen con `poll()` (reloj real en kernel) o
+  `poll_at(now_ms)`/`advance_time_ms()` en tests host.
 
 ## Qué no debe entrar
 
@@ -285,15 +296,13 @@ que declara y reexporta.
 - Límite blando de 600 líneas y duro de 800. Al superarlo, divide por
   responsabilidad (`stack/`, `udp/`, `tcp/`, `netlink/`) con `mod.rs` que solo
   declare y reexporte.
-- `stack.rs` ronda 535 líneas, `stack/icmp.rs` 340, `stack/tcp.rs` 591, `dhcp.rs` 574, `icmp.rs` 185,
-  `stack/tcp/server.rs` 340, `netlink/socket.rs` 552, `netlink.rs` 397,
-  `netlink/route.rs` 93, `netlink/route/request.rs` 321,
-  `netlink/route/route_request.rs` 323, `netlink/route/route_wire.rs` 288,
-  `netlink/route/apply.rs` 348, `netlink/route/inventory.rs` 337,
-  `netlink/route/tests.rs` 546, `netlink/route/provider_tests.rs` 321,
-  `netlink/route/route_tests.rs` 577 y `netlink/tests.rs` 538; todos quedan
-  por debajo del límite blando. Si crece TCP, el siguiente corte natural es
-  `stack/tcp/{state,segment}.rs`.
+- `stack.rs` ronda 745 líneas (bajo el duro de 800), `stack/icmp.rs` 345,
+  `stack/tcp.rs` 790, `stack/tcp/server.rs` 404, `stack/tcp/segment.rs` 205,
+  `stack/tcp/state/{mod,receive,send}.rs` 349/172/611,
+  `stack/tcp/icmp_error.rs` 62, `dhcp.rs` ~740, `icmp.rs` 185,
+  `netlink/socket.rs` 552, `netlink.rs` 397 y el resto de netlink por debajo
+  del límite blando; los archivos nuevos de estado TCP quedan separados por
+  responsabilidad (envío/recepción/conexión).
 - `#[repr(C)]` para cabeceras ABI; tests de `size_of`/`offset_of` cuando
   aplique.
 - Big-endian en los campos de red; netlink es little-endian.

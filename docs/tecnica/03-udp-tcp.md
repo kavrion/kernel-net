@@ -9,10 +9,11 @@ campo no es cero; en envío lo deja a cero, permitido en IPv4.
 
 `TcpHeader` son 20 bytes mínimos; el offset de datos sale del nibble alto de
 `data_offset_flags` (bytes 12-13). `parse` acepta offsets de 20 a 60 bytes y
-rechaza el resto con `Corrupted`; el payload empieza en `data_offset`. Las
-opciones no se interpretan salvo `MSS` en el SYN|ACK; `write_to` zeroa sus
-bytes. El checksum TCP siempre se calcula y se valida con la pseudo-cabecera
-IPv4 (`tcp_checksum`).
+rechaza el resto con `Corrupted`; el payload empieza en `data_offset`.
+`stack/tcp/segment.rs` parsea de forma tolerante las opciones `MSS` y
+`window scale` (0..=14), descarta las desconocidas y construye opciones de SYN
+(`MSS` siempre; `NOP + WS` cuando se negocia). El checksum TCP siempre se
+calcula y se valida con la pseudo-cabecera IPv4 (`tcp_checksum`).
 
 La máquina de estados cubre:
 
@@ -27,8 +28,9 @@ La máquina de estados cubre:
 
 La pila usa la apertura activa para `tcp_connect` y la pasiva para
 `tcp_listen`/`tcp_accept`; el cierre activo/pasivo y el simultáneo comparten la
-misma tabla. `TcpConnection` solo guarda el estado actual; los números de
-secuencia, el MSS del peer, el puerto local de la conexión, la cola de
-recepción, la ventana anunciada y el flag de actualización de ventana viven en
-`stack/tcp.rs`. Cualquier pareja estado/evento no contemplada devuelve
+misma tabla. `TcpConnection` solo guarda el estado actual; la secuencia, el MSS
+del peer, la cola de envío con retransmisión, RTT/RTO, congestión, la cola de
+recepción con reensamblado fuera de orden, la ventana del peer/anunciada,
+keepalive y `TIME_WAIT` viven en `stack/tcp/state/` (ver §8.3 y §8.4). Cualquier
+pareja estado/evento no contemplada por `TcpState::next` devuelve
 `KernelError::Abi(EPROTO)`.

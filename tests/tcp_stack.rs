@@ -191,7 +191,7 @@ fn tcp_receive_queues_in_order_bytes_and_acknowledges() {
 }
 
 #[test]
-fn duplicate_and_future_segments_are_acknowledged_without_queueing() {
+fn future_segments_are_reassembled_and_duplicates_are_acknowledged() {
     let (mut stack, device, port, iss) = established();
     let _ = device.sent();
 
@@ -228,9 +228,9 @@ fn duplicate_and_future_segments_are_acknowledged_without_queueing() {
         b"data",
     ));
     stack.poll();
-    let mut buffer = [0u8; 8];
-    assert_eq!(stack.tcp_recv(port, &mut buffer).unwrap(), Some(4));
-    assert_eq!(&buffer[..4], b"data");
+    let mut buffer = [0u8; 16];
+    assert_eq!(stack.tcp_recv(port, &mut buffer).unwrap(), Some(10));
+    assert_eq!(&buffer[..10], b"datafuture");
     assert_eq!(stack.tcp_recv(port, &mut buffer).unwrap(), None);
 }
 

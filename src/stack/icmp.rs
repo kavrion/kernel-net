@@ -244,6 +244,9 @@ impl<D: NetDevice> NetStack<D> {
         if IPV4_MIN_LEN + payload.len() > usize::from(u16::MAX) {
             return Err(KernelError::InvalidArgument);
         }
+        if !self.link_up {
+            return Err(KernelError::Abi(Errno::ENETDOWN));
+        }
         let next_hop = self.next_hop_mac(dst)?;
         self.send_ipv4(next_hop, IPPROTO_ICMP, dst, &payload)?;
         Ok(data.len())
@@ -333,6 +336,13 @@ impl<D: NetDevice> NetStack<D> {
             let csum = checksum::internet_checksum(&reply);
             reply[2..4].copy_from_slice(&csum.to_be_bytes());
             let _ = self.send_ipv4(eth_src, IPPROTO_ICMP, header.src, &reply);
+            return;
+        }
+        // ICMP destination-unreachable and time-exceeded carry the original
+        // IPv4 header plus at least the first eight transport bytes.
+        if matches!(icmp.kind, 3 | 11) && body.len() >= ICMP_HEADER_LEN + 8 {
+            self.stats.icmp_errors = self.stats.icmp_errors.saturating_add(1);
+            self.handle_icmp_error(icmp.kind, icmp.code, &body[ICMP_HEADER_LEN..]);
         }
     }
 }

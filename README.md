@@ -2,8 +2,9 @@
 
 Pila IPv4 mínima y ladrillos de red del kernel: direcciones, checksum,
 Ethernet/ARP/IPv4/UDP/TCP, ICMP echo y sockets ICMP (`SOCK_DGRAM` ping y
-`SOCK_RAW`), caché ARP, máquina de estados TCP, sockets, netdevice, loopback,
-netlink y un núcleo de cliente DHCP. `NetStack<D>` los
+`SOCK_RAW`), caché ARP, máquina de estados TCP fiable (retransmisión/RTO, OOO, ventanas,
+keepalive, `TIME_WAIT`), sockets, netdevice, loopback, netlink y un cliente
+DHCP con renovación/rebinding. `NetStack<D>` los
 conecta sobre un `NetDevice`; la pila no depende del scheduler ni de hardware.
 
 Estado: parsers y cabeceras, checksum, ARP, IPv4/ICMP echo y sockets ICMP
@@ -15,7 +16,7 @@ membresía, envío usuario-usuario, inventario/provider rtnetlink con loopback y
 enlace Ethernet, dumps GETLINK/GETADDR/GETROUTE/GETNEIGH, mutaciones NEW/SET
 de enlace y NEW/DEL de direcciones, rutas y vecinos, ACK/DONE correctos,
 multicast de enlaces, direcciones, rutas y vecinos, y tolerancia a padding
-final como Linux) implementados; 200 tests de host (134 unitarios y 66 de
+final como Linux) implementados; 220 tests de host (134 unitarios y 86 de
 integración).
 
 | Página | Contenido |

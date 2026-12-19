@@ -91,7 +91,7 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
   `ENOENT` al buscar familias y `EOPNOTSUPP` a peticiones no soportadas (no
   expone familias). No hay tabla FIB mutable en `kernel-net` ni ACK extendido
   con TLVs.
-- 203 tests de host: 134 unitarios por módulo (51 en netlink: 28 en
+- 220 tests de host: 134 unitarios por módulo (51 en netlink: 28 en
   `netlink/tests.rs`, 2 en `socket_tests.rs`, 2 en `generic_tests.rs` y 19 en
   `netlink/route/`; 20 en `unix.rs`, 9 en `unix/seqpacket.rs`, 2 en
   `unix/addr_tests.rs`, 4 en `unix/groups_tests.rs`, 4 en `icmp.rs`) y 69 de
