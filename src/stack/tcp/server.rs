@@ -20,7 +20,7 @@ use crate::tcp::{
 };
 
 use super::super::{
-    EPHEMERAL_PORT_END, EPHEMERAL_PORT_START, NetStack, TCP_DEFAULT_MSS, TCP_MAX_MSS, TCP_WINDOW,
+    EPHEMERAL_PORT_END, EPHEMERAL_PORT_START, NetStack, TCP_DEFAULT_MSS, TCP_MAX_MSS,
 };
 use super::TcpConnectionState;
 use super::segment::{build_tcp_segment, build_tcp_segment_with_options, tcp_mss_option};
@@ -185,7 +185,7 @@ impl<D: NetDevice> NetStack<D> {
             connection.snd_nxt.wrapping_sub(1),
             connection.rcv_nxt,
             TCP_FLAG_SYN | TCP_FLAG_ACK,
-            TCP_WINDOW,
+            connection.available_window(),
             &options,
             &[],
         )

@@ -76,7 +76,7 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | Detectar o reensamblar fragmentos | [`tecnica/02-ethernet-arp-ipv4.md`](tecnica/02-ethernet-arp-ipv4.md) §6 | `../src/ipv4.rs` (`is_fragment`); la pila descarta fragmentos | `ipv4::tests`, `tests/stack_ipv4.rs` |
 | Implementar o cambiar ARP | [`tecnica/02-ethernet-arp-ipv4.md`](tecnica/02-ethernet-arp-ipv4.md) §5 y [`tecnica/04-stack-dhcp.md`](tecnica/04-stack-dhcp.md) §8.1 | `../src/arp.rs`, `../src/stack.rs` (`arp_resolve`, `send_arp_request`) | `arp::tests`, `tests/stack.rs` |
 | Entender `NetStack` o `poll` | [`tecnica/04-stack-dhcp.md#81-poll-y-arp`](tecnica/04-stack-dhcp.md#81-poll-y-arp) §8 | `../src/stack.rs` (`NetStack`, `NetConfig`, `poll`) | `tests/stack.rs`, `tests/stack_ipv4.rs` |
-| Trabajar en TCP (cliente o servidor) | [`tecnica/03-udp-tcp.md`](tecnica/03-udp-tcp.md) §7, [`tecnica/04-stack-dhcp.md`](tecnica/04-stack-dhcp.md) §8.3-§8.4 | `../src/tcp.rs`, `../src/stack/tcp.rs`, `../src/stack/tcp/{segment,server}.rs` | `tcp::tests`, `tests/tcp_stack.rs`, `tests/tcp_server.rs` |
+| Trabajar en TCP (cliente o servidor) | [`tecnica/03-udp-tcp.md`](tecnica/03-udp-tcp.md) §7, [`tecnica/04-stack-dhcp.md`](tecnica/04-stack-dhcp.md) §8.3-§8.4 | `../src/tcp.rs`, `../src/stack/tcp.rs`, `../src/stack/tcp/{segment,server}.rs` | `tcp::tests`, `tests/tcp_stack.rs`, `tests/tcp_stream.rs`, `tests/tcp_server.rs` |
 | Añadir o cambiar UDP | [`tecnica/03-udp-tcp.md`](tecnica/03-udp-tcp.md) §7 y [`tecnica/04-stack-dhcp.md#82-udp`](tecnica/04-stack-dhcp.md#82-udp) §8.2 | `../src/udp.rs`, `../src/stack.rs` (`udp_*`) | `udp::tests`, `tests/stack.rs` |
 | Integrar un `NetDevice` real | `estructura.md` «Un `NetDevice` nuevo» | `../src/netdev.rs` (`NetDevice`); el driver se compone en `kernel` | `netdev::tests`; smokes `net`/`tcp` |
 | Añadir una familia netlink | `estructura.md` «Una familia netlink» | `../src/netlink.rs` | `netlink::tests` |
@@ -94,20 +94,22 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | `ethernet` | [`ethernet.rs`](../src/ethernet.rs) | Cabecera Ethernet II de 14 bytes, EtherTypes y build/parse | `EthernetHeader`, `ETHERTYPE_ARP`, `ETHERTYPE_IPV4` | 3 |
 | `arp` | [`arp.rs`](../src/arp.rs) | Paquete ARP Ethernet/IPv4 y caché acotada con expiración | `ArpPacket`, `ArpOperation`, `ArpEntry`, `ArpCache` | 6 |
 | `ipv4` | [`ipv4.rs`](../src/ipv4.rs) | Cabecera IPv4, longitudes, checksum y detección de fragmentos | `Ipv4Header`, `IPPROTO_ICMP`, `IPPROTO_TCP`, `IPPROTO_UDP` | 6 |
+| `icmp` | [`icmp.rs`](../src/icmp.rs) | Cabecera ICMP echo, checksum y preparación de mensajes de ping socket | `IcmpHeader`, `ICMP_ECHO_REQUEST`, `ICMP_ECHO_REPLY`, `build_echo`, `refresh_checksum`, `prepare_ping_message` | 4 |
 | `udp` | [`udp.rs`](../src/udp.rs) | Cabecera UDP de 8 bytes y validación de longitudes | `UdpHeader` | 3 |
 | `tcp` | [`tcp.rs`](../src/tcp.rs) | Cabecera TCP, estados/eventos y contenedor de conexión | `TcpHeader`, `TcpState`, `TcpEvent`, `TcpConnection` | 8 |
 | `dhcp` | [`dhcp.rs`](../src/dhcp.rs) | Códec BOOTP/DHCP, opciones y máquina de estados del cliente | `DhcpMessage`, `DhcpOptions`, `DhcpClient`, `DhcpLease`, `DhcpEvent` | 11 (integración) |
-| `stack` | [`stack.rs`](../src/stack.rs) | Pila IPv4 sobre `NetDevice`: ARP, ICMP echo reply, UDP, TCP activo/pasivo y bucle de `poll` | `NetStack`, `NetConfig`, `TcpAccepted`, `udp_*`, `tcp_*`, constantes de cola, MSS y backlog | 46 (integración) |
+| `stack` | [`stack.rs`](../src/stack.rs), [`stack/icmp.rs`](../src/stack/icmp.rs) | Pila IPv4 sobre `NetDevice`: ARP, ICMP echo y sockets ping/raw, loopback local, UDP, TCP activo/pasivo y bucle de `poll` | `NetStack`, `NetConfig`, `TcpAccepted`, `IcmpKind`, `icmp_*`, `udp_*`, `tcp_*`, constantes de cola, MSS y backlog | 48 (integración) |
 | `stack/tcp` | [`stack/tcp.rs`](../src/stack/tcp.rs) | Estado por conexión, demultiplexado, handshake, datos, FIN/RST y cierre | `TcpConnectionState` interno, `tcp_checksum` | incluidos en `stack` |
 | `stack/tcp/server` | [`stack/tcp/server.rs`](../src/stack/tcp/server.rs) | Listeners, `SYN_RECEIVED`, colas de pendientes/aceptadas y handles efímeros | `TcpAccepted`, `TCP_DEFAULT_BACKLOG`, `TCP_MAX_BACKLOG` | incluidos en `tcp_server` |
 | `stack/tcp/segment` | [`stack/tcp/segment.rs`](../src/stack/tcp/segment.rs) | Constructores de segmento, opción MSS, checksum y comparación de secuencias | `tcp_checksum` | incluidos en `tcp_stack`/`tcp_server` |
 | `socket` | [`socket.rs`](../src/socket.rs) | Trait `Socket`, direcciones y tabla de descriptores | `Socket`, `SocketAddr`, `AddressFamily`, `SocketType`, `SocketTable` | 3 |
 | `netdev` | [`netdev.rs`](../src/netdev.rs) | Contrato de interfaz de red y flags `IFF_*` | `NetDevice`, `NetdevFlags` | 1 |
 | `loopback` | [`loopback.rs`](../src/loopback.rs) | Interfaz `lo` en memoria con cola acotada | `LoopbackDevice` | 5 |
-| `unix` | [`unix.rs`](../src/unix.rs), [`unix/seqpacket.rs`](../src/unix/seqpacket.rs), [`unix/addr_tests.rs`](../src/unix/addr_tests.rs) | Sockets locales stream/datagram/seqpacket, pathname/abstract (con o sin NUL final), colas acotadas, límites de mensaje seqpacket y credenciales/derechos por segmento o mensaje | `UnixAddr`, `UnixSocket`, `UnixSocketType`, `UnixReceived`, `send_with_creds`, `recv_from_with_creds` | 31 |
+| `unix` | [`unix.rs`](../src/unix.rs), [`unix/seqpacket.rs`](../src/unix/seqpacket.rs), [`unix/addr_tests.rs`](../src/unix/addr_tests.rs), [`unix/groups_tests.rs`](../src/unix/groups_tests.rs) | Sockets locales stream/datagram/seqpacket, pathname/abstract (con o sin NUL final), colas acotadas, límites de mensaje seqpacket y credenciales/derechos/grupos suplementarios por segmento o mensaje | `UnixAddr`, `UnixSocket`, `UnixSocketType`, `UnixReceived`, `send_with_creds`, `recv_from_with_creds`, `peer_groups`, `connect_with_creds_and_groups` | 35 |
 | `netlink` | [`netlink.rs`](../src/netlink.rs), [`netlink/socket.rs`](../src/netlink/socket.rs), [`netlink/queue.rs`](../src/netlink/queue.rs), [`netlink/options.rs`](../src/netlink/options.rs), [`netlink/generic.rs`](../src/netlink/generic.rs), [`netlink/route/`](../src/netlink/route/), [`netlink/tests.rs`](../src/netlink/tests.rs), [`netlink/socket_tests.rs`](../src/netlink/socket_tests.rs), [`netlink/generic_tests.rs`](../src/netlink/generic_tests.rs) | Cabeceras/atributos y `sockaddr_nl`; socket con cola acotada, registro `Weak` por protocolo/pid, grupos, envío unicast/multicast, membresía y opciones booleanas `SOL_NETLINK`, `PKTINFO`, `broadcast_uevent` al grupo 1, `NETLINK_ROUTE` de laboratorio (inventario/provider de enlaces, direcciones, rutas y vecinos, dumps GETLINK/GETADDR/GETROUTE/GETNEIGH, mutaciones NEW/SET de enlace y NEW/DEL de dirección/ruta/vecino, ACK/DONE con `nlmsg_pid` del emisor cuando el header llega a 0, hotplug multicast, tolerancia a padding final como Linux, Ethernet sin `IFLA_INFO_KIND`) y `NETLINK_GENERIC` mínimo (solo controlador) | `NetlinkSocket`, `NetlinkReceived`, `NetlinkOptions`, `NlMsgHeader`, `NlMsgFlags`, `NlAttrHeader`, `NetlinkProtocol`, `broadcast_uevent`, `KOBJECT_UEVENT_*`, `NETLINK_*`, `set_membership`, `groups_mask`, `RouteSnapshot`, `RouteProvider`, `RouteLink`, `RouteAddr`, `RouteEntry`, `RouteNeighbor`, `RouteIp`, `set_route_provider`, `clear_route_provider`, `broadcast_route_link`, `broadcast_route_addr`, `broadcast_route_entry`, `broadcast_route_neighbor`, `IfInfoMsg`, `IfAddrMsg`, `RtMsg`, `NdMsg` | 51 |
+| `tests/tcp_stream.rs` | `../tests/tcp_stream.rs` | Flujo TCP mayor que la cola RX (1 MiB+), ventana anunciada decreciente, ACK de bytes fuera de ventana sin avanzar `rcv_nxt`, ACK de actualización de ventana al drenar, `MSG_PEEK` sin consumir y datos en `FinWait1` tras cierre local | `TCP_WINDOW`, `TCP_RX_QUEUE_BYTES`, `tcp_recv`, `tcp_peek` | 3 |
 
-Total actual: **183 tests de host** (126 unitarios y 57 de integración en
+Total actual: **203 tests de host** (134 unitarios y 69 de integración en
 `tests/`).
 
 ## Contratos con el kernel y reglas de dependencia
@@ -169,11 +171,12 @@ Integración con `kernel`:
   `NetStack<Nic>` (enum que despacha a ambos) con la configuración DHCP o
   estática de QEMU user-mode. virtio-net tiene prioridad; e1000e es el
   fallback cuando no hay virtio.
-- La pila expone `listen`/`accept` no bloqueantes, pero no tiene
-  retransmisión, RTT, temporizadores ni ventana dinámica. `kernel` ya cablea
+- La pila expone `listen`/`accept` no bloqueantes y ventana de recepción
+  dinámica (hueco de cola RX, ACK de actualización al drenar), pero no tiene
+  retransmisión, RTT, temporizadores ni window scaling. `kernel` ya cablea
   `listen`/`accept`/`accept4` y `Pending::NetAccept`; la deuda de este crate es
-  retransmisión, ventana y temporizadores. La aplicación de
-  DHCP al arranque y sus temporizadores tampoco están aquí.
+  retransmisión, window scaling y temporizadores. La aplicación de DHCP al
+  arranque y sus temporizadores tampoco están aquí.
 
 Reglas de dependencia:
 
@@ -231,14 +234,15 @@ Límites actuales:
   dinámica aplicada. El módulo `dhcp` calcula el lease, pero no toca
   `NetConfig`; `NetConfig::dns` sigue siendo informativo.
 - IPv4 sin reensamblado de fragmentos: la pila descarta los fragmentos.
-- ICMP solo responde a echo request; no hay errores ICMP ni otros tipos.
+- ICMP responde a echo request y expone sockets ping/raw; los mensajes de error y otros tipos ICMP no se procesan (solo se entregan a `SOCK_RAW`).
 - UDP: sin checksum de salida, sin `connect` en la pila (el peer lo filtra
   `kernel`), cola de 16 datagramas o 64 KiB por socket con descarte del más
   antiguo.
-- TCP: apertura activa y pasiva (`listen`/`accept`) con colas acotadas. Sin
-  retransmisión, RTO, temporizadores, ventana dinámica ni reensamblado fuera de
-  orden; un `send` acepta como mucho un MSS y la ventana anunciada es fija
-  (65535). No hay `TIME_WAIT` temporizado: el handle permanece hasta
+- TCP: apertura activa y pasiva (`listen`/`accept`) con colas acotadas y
+  ventana de recepción dinámica (hueco libre de la cola RX, máximo 65535, sin
+  window scaling; ACK de actualización al drenar). Sin retransmisión, RTO,
+  temporizadores ni reensamblado fuera de orden; un `send` acepta como mucho
+  un MSS. No hay `TIME_WAIT` temporizado: el handle permanece hasta
   `tcp_unbind`.
 - DHCP: solo cliente (DISCOVER/OFFER/REQUEST/ACK/NAK), sin renovación,
   rebinding, relay/agente ni servidor; sin temporizadores ni sockets.
@@ -261,15 +265,15 @@ Límites actuales:
   de la configuración de arranque y vecinos ARP, sin FIB mutable) y el hotplug
   multicast al publicar la pila. Las mutaciones de la interfaz activa siguen
   devolviendo `EOPNOTSUPP` con el provider real.
-- `AF_UNIX` transporta derechos `SCM_RIGHTS` como handles opacos en el mensaje
+- `AF_UNIX` transporta grupos suplementarios del peer (`set_owner_groups`/`set_peer_identity`/`peer_groups`) para `SO_PEERGROUPS` y derechos `SCM_RIGHTS` como handles opacos en el mensaje
   (el kernel los duplica/instala y libera al descartar o truncar); los streams
   adjuntan derechos al primer byte y guardan credenciales de peer solo si el
   wrapper las conoce. `SOCK_SEQPACKET` conserva límites de mensaje con colas
   acotadas por conexión/dirección (128 mensajes/64 KiB, mensaje máximo 64 KiB)
   y trunca al buffer del receptor sin perder los mensajes siguientes.
-- Límites observados en la validación integrada: `ping` falla porque faltan
-  sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` en el kernel; el DNS externo no es
-  verificable en el entorno de pruebas; LUKS y btrfs quedan fuera del MVP; el
+- Límites observados en la validación integrada: `ping -c 1` funciona con
+  `SOCK_DGRAM` (id/comprobación del kernel) y `SOCK_RAW` con `CAP_NET_RAW`;
+  el DNS externo no es verificable en el entorno de pruebas; LUKS y btrfs quedan fuera del MVP; el
   taint `old-kernel` aparece porque `uname` informa 0.1.0.
 
 Deuda y próximos pasos coherentes con F3.3:

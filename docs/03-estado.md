@@ -7,7 +7,10 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
 - Checksum RFC 1071: implementado con vector conocido.
 - Caché ARP: inserción, refresco, expiración y desalojo del más antiguo.
 - IPv4: cabecera, checksum y detección de fragmentos; sin reensamblado.
-- ICMP: echo reply a peticiones echo; sin mensajes de error ni otros tipos.
+- ICMP: echo reply a peticiones echo, sockets `SOCK_DGRAM` (ping con id y
+  checksum del kernel) y `SOCK_RAW` (cabecera IP incluida, sin reescribir el
+  payload), entrega de echo reply por id y loopback local para `127.0.0.0/8` y
+  la IP propia; los errores ICMP y otros tipos solo se entregan a `SOCK_RAW`.
 - UDP: cabecera, cola de 16 datagramas y 64 KiB por socket, puerto efímero o
   enlazado y validación de checksum con pseudo-cabecera en recepción. El envío
   deja el checksum a cero (permitido en IPv4).
@@ -16,9 +19,12 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
   aceptación acotadas por `backlog`, y `tcp_accept` devuelve un handle efímero
   con `(remote_ip, remote_port)`. Los handles no colisionan con puertos
   cliente ni listeners y comparten el puerto de escucha en la cabecera. Hay
-  datos, FIN/RST y checksum con pseudo-cabecera, pero no retransmisión,
-  estimación de RTT, ventana dinámica ni reensamblado de segmentos fuera de
-  orden; un segmento fuera de orden se reconoce para pedir retransmisión.
+  datos, FIN/RST y checksum con pseudo-cabecera; la ventana de recepción es
+  dinámica según el hueco de la cola RX (máximo `TCP_WINDOW`, sin window
+  scaling), `rcv_nxt` solo avanza por bytes aceptados y `poll()` emite ACKs de
+  actualización al drenar. No hay retransmisión, estimación de RTT,
+  temporizadores ni reensamblado de segmentos fuera de orden; un segmento
+  fuera de orden se reconoce para pedir retransmisión.
 - DHCP: códec de cabecera fija (236 bytes + magic cookie), opciones y
   máquina de estados `Init -> Selecting -> Requesting -> Bound` con DISCOVER,
   OFFER, REQUEST, ACK y NAK. Sin sockets, temporizadores, renovación ni
@@ -85,11 +91,12 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
   `ENOENT` al buscar familias y `EOPNOTSUPP` a peticiones no soportadas (no
   expone familias). No hay tabla FIB mutable en `kernel-net` ni ACK extendido
   con TLVs.
-- 183 tests de host: 126 unitarios por módulo (51 en netlink: 28 en
+- 203 tests de host: 134 unitarios por módulo (51 en netlink: 28 en
   `netlink/tests.rs`, 2 en `socket_tests.rs`, 2 en `generic_tests.rs` y 19 en
   `netlink/route/`; 20 en `unix.rs`, 9 en `unix/seqpacket.rs`, 2 en
-  `unix/addr_tests.rs`) y 57 de integración en `tests/` (`stack.rs`,
-  `stack_ipv4.rs`, `tcp_stack.rs`, `tcp_server.rs`, `dhcp.rs`).
+  `unix/addr_tests.rs`, 4 en `unix/groups_tests.rs`, 4 en `icmp.rs`) y 69 de
+  integración en `tests/` (`stack.rs`, `stack_icmp.rs`, `stack_ipv4.rs`,
+  `tcp_stack.rs`, `tcp_stream.rs`, `tcp_server.rs`, `dhcp.rs`).
 
 ## Validación vigente
 
@@ -103,8 +110,11 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
 
 ## Limitaciones observadas y pendientes obligatorios
 
-- `ping` falla porque faltan sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` en el
-  kernel; este crate solo responde echo reply dentro de `NetStack`.
+- `ping -c 1` funciona mediante `SOCK_DGRAM` (id/checksum del kernel) y
+  `SOCK_RAW` con `CAP_NET_RAW`; los errores ICMP y otros tipos no se procesan
+  (solo se entregan a `SOCK_RAW`). `ping_group_range` aún no es un sysctl de
+  procfs: el wrapper de `kernel` usa por defecto `0..=2^31-1` (equivalente a
+  Arch/systemd) hasta exponer `/proc/sys/net/ipv4/ping_group_range`.
 - El DNS externo no se puede verificar en el entorno de pruebas actual.
 - LUKS y btrfs quedan fuera del MVP.
 - La identidad ya es Kavrion (`uname` `0.1.0-kavrion`); systemd mantiene el aviso/taint `old-kernel` por el número 0.1.0 (menor que 5.14), benigno.

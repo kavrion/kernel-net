@@ -44,7 +44,12 @@ la pila descarta los fragmentos y no hay reensamblado.
 `compute_checksum` serializa la cabecera, pone el checksum a cero y aplica RFC
 1071.
 
-ICMP se limita a echo reply: la pila acepta un echo request (`type 8`, `code
-0`), valida el checksum, reescribe el tipo a 0 y devuelve el mismo payload al
-origen. Los demás tipos y los mensajes de error se ignoran. `IPPROTO_ICMP` es
-la constante de despacho; no hay API pública de ICMP.
+El módulo `icmp` define `IcmpHeader` (tipo, código, checksum, id y secuencia,
+longitudes y byte order), `build_echo`, `refresh_checksum` y
+`prepare_ping_message` (reescritura del id con el del socket y recálculo de
+checksum). La pila valida el checksum de todos los mensajes ICMP aceptados,
+responde a echo request (`type 8`, `code 0`) reescribiendo el tipo a 0 y
+entregando la copia completa de los paquetes a los sockets `SOCK_RAW`; los
+echo reply (`type 0`) se demultiplexan por id hacia el socket ping
+`SOCK_DGRAM` correspondiente. Los mensajes de error y otros tipos solo se
+entregan a `SOCK_RAW`. `IPPROTO_ICMP` sigue siendo la constante de despacho.

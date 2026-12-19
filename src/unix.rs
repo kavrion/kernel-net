@@ -34,6 +34,8 @@ use kernel_core::{KernelError, KernelResult};
 
 #[cfg(test)]
 mod addr_tests;
+#[cfg(test)]
+mod groups_tests;
 mod seqpacket;
 
 use seqpacket::{SeqpacketChannel, SeqpacketEnd};
@@ -271,6 +273,9 @@ struct State {
     nonblock: bool,
     owner_creds: Ucred,
     peer_creds: Ucred,
+    owner_groups: Vec<u32>,
+    peer_groups: Vec<u32>,
+    peer_known: bool,
     listener: Option<Listener>,
     stream: Option<StreamEnd>,
     seqpacket: Option<SeqpacketEnd>,
@@ -286,6 +291,9 @@ impl State {
             nonblock: false,
             owner_creds: Ucred::default(),
             peer_creds: Ucred::default(),
+            owner_groups: Vec::new(),
+            peer_groups: Vec::new(),
+            peer_known: false,
             listener: None,
             stream: None,
             seqpacket: None,
@@ -590,7 +598,7 @@ impl UnixSocket {
 
     /// Create a connected pair, the object behind `socketpair(2)`.
     pub fn pair(kind: UnixSocketType) -> (Self, Self) {
-        match kind {
+        let (first, second) = match kind {
             UnixSocketType::Stream => {
                 let channel = Arc::new(StreamChannel::new());
                 let first = Self {
@@ -624,7 +632,10 @@ impl UnixSocket {
                 }
                 (first, second)
             }
-        }
+        };
+        first.inner.state.lock().peer_known = true;
+        second.inner.state.lock().peer_known = true;
+        (first, second)
     }
 
     /// Socket type selected at creation.
@@ -742,9 +753,19 @@ impl UnixSocket {
     /// `ECONNREFUSED` and a full backlog is `EAGAIN` (the syscall is
     /// synchronous in this phase). Datagram sockets only record the peer.
     pub fn connect_with_creds(&self, addr: &UnixAddr, creds: Ucred) -> KernelResult<()> {
+        self.connect_with_creds_and_groups(addr, creds, &[])
+    }
+
+    /// Connect to a bound name reporting `creds` and supplementary `groups`.
+    pub fn connect_with_creds_and_groups(
+        &self,
+        addr: &UnixAddr,
+        creds: Ucred,
+        groups: &[u32],
+    ) -> KernelResult<()> {
         match self.kind() {
-            UnixSocketType::Stream => self.connect_stream(addr, creds),
-            UnixSocketType::Seqpacket => self.connect_seqpacket(addr, creds),
+            UnixSocketType::Stream => self.connect_stream(addr, creds, groups),
+            UnixSocketType::Seqpacket => self.connect_seqpacket(addr, creds, groups),
             UnixSocketType::Datagram => self.connect_datagram(addr),
         }
     }
@@ -754,9 +775,23 @@ impl UnixSocket {
         self.inner.state.lock().owner_creds = creds;
     }
 
+    /// Store the supplementary groups of the process that created this socket.
+    pub fn set_owner_groups(&self, groups: &[u32]) {
+        self.inner.state.lock().owner_groups = groups.to_vec();
+    }
+
     /// Store the credentials reported by `SO_PEERCRED` for this endpoint.
     pub fn set_peer_creds(&self, creds: Ucred) {
         self.inner.state.lock().peer_creds = creds;
+    }
+
+    /// Store the peer credentials and supplementary groups and mark the peer
+    /// identity as known for `SO_PEERGROUPS`.
+    pub fn set_peer_identity(&self, creds: Ucred, groups: &[u32]) {
+        let mut state = self.inner.state.lock();
+        state.peer_creds = creds;
+        state.peer_groups = groups.to_vec();
+        state.peer_known = true;
     }
 
     /// Credentials of the known peer for `SO_PEERCRED` (zero when unknown).
@@ -764,7 +799,15 @@ impl UnixSocket {
         self.inner.state.lock().peer_creds
     }
 
-    fn connect_stream(&self, addr: &UnixAddr, creds: Ucred) -> KernelResult<()> {
+    /// Supplementary groups of the known peer, or `None` when no peer
+    /// identity was recorded for this endpoint (`SO_PEERGROUPS` reports
+    /// `ENOTCONN` in that case).
+    pub fn peer_groups(&self) -> Option<Vec<u32>> {
+        let state = self.inner.state.lock();
+        state.peer_known.then(|| state.peer_groups.clone())
+    }
+
+    fn connect_stream(&self, addr: &UnixAddr, creds: Ucred, groups: &[u32]) -> KernelResult<()> {
         let client_local = {
             let state = self.inner.state.lock();
             if state.stream.is_some() {
@@ -781,10 +824,12 @@ impl UnixSocket {
         }
         let channel = Arc::new(StreamChannel::new());
         let server_creds;
+        let server_groups;
         {
             let mut target_state = target.state.lock();
             let server_local = target_state.local.clone();
             server_creds = target_state.owner_creds;
+            server_groups = target_state.owner_groups.clone();
             let Some(listener) = target_state.listener.as_mut() else {
                 return Err(err(Errno::ECONNREFUSED));
             };
@@ -797,7 +842,12 @@ impl UnixSocket {
                 Arc::clone(&channel),
                 1,
             ));
-            server.state.lock().peer_creds = creds;
+            {
+                let mut server_state = server.state.lock();
+                server_state.peer_creds = creds;
+                server_state.peer_groups = groups.to_vec();
+                server_state.peer_known = true;
+            }
             listener.pending.push_back(server);
         }
         let mut state = self.inner.state.lock();
@@ -807,10 +857,12 @@ impl UnixSocket {
         state.stream = Some(StreamEnd { channel, side: 0 });
         state.peer = Some(addr.clone());
         state.peer_creds = server_creds;
+        state.peer_groups = server_groups;
+        state.peer_known = true;
         Ok(())
     }
 
-    fn connect_seqpacket(&self, addr: &UnixAddr, creds: Ucred) -> KernelResult<()> {
+    fn connect_seqpacket(&self, addr: &UnixAddr, creds: Ucred, groups: &[u32]) -> KernelResult<()> {
         let client_local = {
             let state = self.inner.state.lock();
             if state.seqpacket.is_some() {
@@ -827,10 +879,12 @@ impl UnixSocket {
         }
         let channel = Arc::new(SeqpacketChannel::new());
         let server_creds;
+        let server_groups;
         {
             let mut target_state = target.state.lock();
             let server_local = target_state.local.clone();
             server_creds = target_state.owner_creds;
+            server_groups = target_state.owner_groups.clone();
             let Some(listener) = target_state.listener.as_mut() else {
                 return Err(err(Errno::ECONNREFUSED));
             };
@@ -843,7 +897,12 @@ impl UnixSocket {
                 Arc::clone(&channel),
                 1,
             ));
-            server.state.lock().peer_creds = creds;
+            {
+                let mut server_state = server.state.lock();
+                server_state.peer_creds = creds;
+                server_state.peer_groups = groups.to_vec();
+                server_state.peer_known = true;
+            }
             listener.pending.push_back(server);
         }
         let mut state = self.inner.state.lock();
@@ -853,6 +912,8 @@ impl UnixSocket {
         state.seqpacket = Some(SeqpacketEnd { channel, side: 0 });
         state.peer = Some(addr.clone());
         state.peer_creds = server_creds;
+        state.peer_groups = server_groups;
+        state.peer_known = true;
         Ok(())
     }
 

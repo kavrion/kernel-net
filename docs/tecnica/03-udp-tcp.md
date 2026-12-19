@@ -28,6 +28,7 @@ La máquina de estados cubre:
 La pila usa la apertura activa para `tcp_connect` y la pasiva para
 `tcp_listen`/`tcp_accept`; el cierre activo/pasivo y el simultáneo comparten la
 misma tabla. `TcpConnection` solo guarda el estado actual; los números de
-secuencia, el MSS del peer, el puerto local de la conexión y la cola de
-recepción viven en `stack/tcp.rs`. Cualquier pareja estado/evento no contemplada
-devuelve `KernelError::Abi(EPROTO)`.
+secuencia, el MSS del peer, el puerto local de la conexión, la cola de
+recepción, la ventana anunciada y el flag de actualización de ventana viven en
+`stack/tcp.rs`. Cualquier pareja estado/evento no contemplada devuelve
+`KernelError::Abi(EPROTO)`.

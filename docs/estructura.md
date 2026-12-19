@@ -16,11 +16,13 @@ kernel-net/
 │   ├── ethernet.rs       # cabecera Ethernet II
 │   ├── arp.rs            # paquete ARP y ArpCache
 │   ├── ipv4.rs           # cabecera IPv4 y detección de fragmentos
+│   ├── icmp.rs           # cabecera ICMP echo, checksum y helpers de ping socket
 │   ├── udp.rs            # cabecera UDP
 │   ├── tcp.rs            # cabecera TCP y máquina de estados
 │   ├── dhcp.rs           # códec BOOTP/DHCP y máquina de estados del cliente
-│   ├── stack.rs          # NetStack: ARP, IPv4, ICMP, UDP y demux TCP
+│   ├── stack.rs          # NetStack: ARP, IPv4, ICMP, loopback, UDP y demux TCP
 │   ├── stack/
+│   │   ├── icmp.rs       # tabla de sockets ICMP ping/raw, entrega y colas acotadas
 │   │   ├── tcp.rs        # estado por conexión, handshake, datos y cierre
 │   │   └── tcp/
 │   │       ├── segment.rs # constructores, MSS, checksum y secuencias
@@ -31,6 +33,7 @@ kernel-net/
 │   ├── unix.rs           # sockets AF_UNIX: registro, canales, colas y credenciales
 │   ├── unix/
 │   │   ├── addr_tests.rs # tests de sockaddr_un y pathnames sin NUL
+│   │   ├── groups_tests.rs # tests de grupos suplementarios del peer
 │   │   └── seqpacket.rs  # canal SOCK_SEQPACKET de mensajes acotado y sus tests
 │   ├── netlink.rs        # cabeceras, flags, atributos, sockaddr_nl, constantes y reexports
 │   └── netlink/
@@ -59,8 +62,10 @@ kernel-net/
 │   ├── support/
 │   │   └── mod.rs        # NetDevice fake y helpers de frames
 │   ├── stack.rs          # ARP, ICMP, UDP y API de NetStack
+│   ├── stack_icmp.rs     # sockets ICMP ping/raw, loopback y filtrado
 │   ├── stack_ipv4.rs     # IPv4, checksum, gateway y broadcast
 │   ├── tcp_stack.rs      # handshake, datos, FIN/RST y checksum TCP
+│   ├── tcp_stream.rs     # flujo > 64 KiB, ventana dinámica y ACK de actualización
 │   ├── tcp_server.rs     # listen/accept, SYN_RECV, datos, FIN/RST y backlog
 │   └── dhcp.rs           # códec, opciones y estados DISCOVER/OFFER/REQUEST/ACK
 └── docs/
@@ -93,18 +98,21 @@ helpers propios y no necesita red.
 | `src/ethernet.rs` | Cabecera Ethernet II, EtherTypes, parse/build |
 | `src/arp.rs` | Paquete ARP Ethernet/IPv4 y caché acotada con timeout |
 | `src/ipv4.rs` | Cabecera IPv4, longitudes, checksum y flag de fragmento |
+| `src/icmp.rs` | Cabecera ICMP echo (`IcmpHeader`), `build_echo`, `refresh_checksum` y `prepare_ping_message` |
 | `src/udp.rs` | Cabecera UDP de 8 bytes y validación de longitud |
 | `src/tcp.rs` | Cabecera TCP, estados/eventos y `TcpConnection` |
 | `src/dhcp.rs` | Cabecera BOOTP/DHCP, opciones, builders DISCOVER/REQUEST y máquina de estados del cliente |
-| `src/stack.rs` | `NetStack<D>`: configuración, `poll`, resolución ARP, ICMP echo reply, colas UDP, puertos y despacho TCP activo/pasivo |
-| `src/stack/tcp.rs` | `TcpConnectionState` por conexión, ISN/MSS, ACK, FIN/RST y despacho |
+| `src/stack.rs` | `NetStack<D>`: configuración, `poll`, resolución ARP, entrega local de loopback/IP propia, despacho ICMP, colas UDP, puertos y despacho TCP activo/pasivo |
+| `src/stack/icmp.rs` | `IcmpKind`, tabla `IcmpSockets`, bind de id/IP, envío ping/raw, recepción con cabecera IP o sin ella, colas de 16 mensajes/64 KiB y `handle_icmp` |
+| `src/stack/tcp.rs` | `TcpConnectionState` por conexión, ISN/MSS, cola RX acotada, ventana anunciada según hueco libre, ACK parcial, ACK de actualización de ventana (`flush_tcp_window_updates` desde `poll`), FIN/RST y despacho |
 | `src/stack/tcp/segment.rs` | Constructores de segmento, opción MSS, checksum con pseudo-cabecera y comparación de secuencias |
 | `src/stack/tcp/server.rs` | `TcpListener`, `SYN_RECEIVED`, colas de pendientes/aceptadas y handles efímeros |
 | `src/socket.rs` | Trait `Socket`, `SocketAddr` y tabla de descriptores |
 | `src/netdev.rs` | Trait `NetDevice` y `NetdevFlags` |
 | `src/loopback.rs` | Implementación en memoria de `NetDevice` |
-| `src/unix.rs` | `AF_UNIX` stream/datagram/seqpacket: registro global `Weak` de pathname/abstract, canales y colas acotadas, `listen`/`accept` para stream y seqpacket, `send_to` con origen, `Ucred`/derechos opacos por mensaje (`*_with_creds_rights`), metadatos de recepción (`recv_with_metadata`) y `peer_creds`. `decode_addr` acepta pathname con NUL o sin él (usa todo `sun_path[..len]`). |
+| `src/unix.rs` | `AF_UNIX` stream/datagram/seqpacket: registro global `Weak` de pathname/abstract, canales y colas acotadas, `listen`/`accept` para stream y seqpacket, `send_to` con origen, `Ucred`/derechos opacos por mensaje (`*_with_creds_rights`), metadatos de recepción (`recv_with_metadata`), `peer_creds` y grupos suplementarios del peer (`set_owner_groups`, `set_peer_identity`, `peer_groups`, `connect_with_creds_and_groups`). `decode_addr` acepta pathname con NUL o sin él (usa todo `sun_path[..len]`). |
 | `src/unix/addr_tests.rs` | Tests host de `decode_addr`: pathname sin NUL, NUL embebido y límite de `sun_path`, más `bind`/`connect` pathname sin NUL en stream y datagram (el rechazo de UTF-8 inválido sigue en `unix::tests`). |
+| `src/unix/groups_tests.rs` | Tests host de grupos suplementarios propagados por `socketpair`/stream/seqpacket y peer desconocido/datagram. |
 | `src/unix/seqpacket.rs` | Canal `SOCK_SEQPACKET`: colas de mensajes por dirección (128 mensajes/64 KiB), límite de mensaje, truncado, backpressure, `shutdown`/cierre, readiness y tests unitarios del canal y de la API `UnixSocket`. |
 | `src/netlink.rs` | Cabeceras, flags, atributos y `sockaddr_nl` netlink; constantes de protocolos (`ROUTE`, `KOBJECT_UEVENT`, `GENERIC`), grupos `KOBJECT_UEVENT`, opciones `SOL_NETLINK`, tipos `RTM_*`, flags de generic netlink y reexports del socket, cola, opciones y `route`. Sin lógica de cola. |
 | `src/netlink/socket.rs` | `NetlinkSocket`: registro global de sockets ligados por `Weak` y `(protocolo, pid)`, autobind, `EADDRINUSE`, envío usuario-usuario unicast/multicast, despacho de peticiones `NETLINK_ROUTE`/`NETLINK_GENERIC` (sustituye `nlmsg_pid = 0` por el pid del emisor), `broadcast_uevent` solo al grupo 1, `broadcast_route_message` por grupo rtnetlink, `recv_message`/`peek_message`/`recv`/`peek_len`, `set_membership`/`groups_mask` y opciones `SOL_NETLINK`. |
@@ -130,6 +138,7 @@ helpers propios y no necesita red.
 | `tests/stack.rs` | Integración de ARP, ICMP, UDP y API pública de `NetStack` |
 | `tests/stack_ipv4.rs` | Integración de IPv4, checksums, gateway y broadcast |
 | `tests/tcp_stack.rs` | Integración del cliente TCP: handshake, datos, MSS, FIN/RST y checksum |
+| `tests/tcp_stream.rs` | Integración de recepción >64 KiB: llena la cola, comprueba ventana 0, bytes fuera de ventana sin ACK, actualización de ventana al drenar, `tcp_peek` sin consumir y datos en `FinWait1` |
 | `tests/tcp_server.rs` | Integración del servidor TCP: listen/accept, SYN_RECV, datos, FIN/RST, backlog y handles |
 | `tests/dhcp.rs` | Integración del códec/estado DHCP: opciones, cotas, OFFER/REQUEST/ACK/NAK y transiciones |
 | `README.md` | Índice del repositorio y enlaces a `docs/` |
@@ -244,14 +253,15 @@ que declara y reexporta.
 
 ## Dónde van los tests
 
-- **Unitarios**: en cada archivo, `#[cfg(test)] mod tests` (126 tests; 28 en
+- **Unitarios**: en cada archivo, `#[cfg(test)] mod tests` (134 tests; 28 en
   `netlink/tests.rs`, 2 en `netlink/socket_tests.rs`, 2 en
   `netlink/generic_tests.rs`, 19 en `netlink/route/*_tests.rs`, 20 en
-  `unix.rs`, 2 en `unix/addr_tests.rs` y 9 en `unix/seqpacket.rs`).
-- **Integración de la pila**: en `tests/` (`stack.rs`, `stack_ipv4.rs`,
-  `tcp_stack.rs`, `tcp_server.rs`) con `tests/support/mod.rs` como `NetDevice`
-  fake, más `tests/dhcp.rs` sin red (57 tests; 183 en total). No requieren red
-  real.
+  `unix.rs`, 2 en `unix/addr_tests.rs`, 9 en `unix/seqpacket.rs`, 4 en
+  `unix/groups_tests.rs` y 4 en `icmp.rs`).
+- **Integración de la pila**: en `tests/` (`stack.rs`, `stack_icmp.rs`,
+  `stack_ipv4.rs`, `tcp_stack.rs`, `tcp_server.rs`) con `tests/support/mod.rs`
+  como `NetDevice` fake, más `tests/dhcp.rs` sin red (66 tests; 200 en total).
+  No requieren red real.
 - **Fuzzing de parsers**: en la infraestructura de tests del workspace, no como
   código de producción en `src/`.
 - Los tests pueden usar `unwrap()`/`expect()`; el código no-test no.
@@ -275,7 +285,7 @@ que declara y reexporta.
 - Límite blando de 600 líneas y duro de 800. Al superarlo, divide por
   responsabilidad (`stack/`, `udp/`, `tcp/`, `netlink/`) con `mod.rs` que solo
   declare y reexporte.
-- `stack.rs` ronda 530 líneas, `stack/tcp.rs` 591, `dhcp.rs` 574,
+- `stack.rs` ronda 535 líneas, `stack/icmp.rs` 340, `stack/tcp.rs` 591, `dhcp.rs` 574, `icmp.rs` 185,
   `stack/tcp/server.rs` 340, `netlink/socket.rs` 552, `netlink.rs` 397,
   `netlink/route.rs` 93, `netlink/route/request.rs` 321,
   `netlink/route/route_request.rs` 323, `netlink/route/route_wire.rs` 288,

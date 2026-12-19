@@ -1,14 +1,17 @@
 # kernel-net — documentación técnica
 
-**Versión:** 0.7 · **Estado:** pila IPv4 mínima con ARP, ICMP echo, UDP y TCP
-cliente/servidor pasivo, `AF_UNIX` stream/datagram/seqpacket con credenciales y
-derechos por segmento o mensaje, netlink con grupos/cola/envío usuario-usuario,
-`NETLINK_ROUTE` de laboratorio con inventario loopback/Ethernet, dumps
-GETLINK/GETADDR/GETROUTE/GETNEIGH, mutaciones NEW/SET de enlace y NEW/DEL de
-dirección/ruta/vecino, ACK/DONE, multicast de enlaces/direcciones/rutas/vecinos
-y tolerancia a padding final como Linux, `NETLINK_GENERIC` mínimo (solo
-controlador) y un núcleo de cliente DHCP; 183 tests de host (126 unitarios y 57
-de integración).
+**Versión:** 0.8 · **Estado:** pila IPv4 mínima con ARP, ICMP echo, UDP y TCP
+cliente/servidor pasivo con ventana de recepción dinámica según el hueco de la
+cola RX (máximo `TCP_WINDOW`, sin window scaling), ACK parcial y actualizaciones
+de ventana al drenar, `AF_UNIX` stream/datagram/seqpacket con credenciales,
+grupos suplementarios y derechos por segmento o mensaje, ICMP ping/raw
+(`SOCK_DGRAM`/`SOCK_RAW`), loopback local, netlink con grupos/cola/envío
+usuario-usuario, `NETLINK_ROUTE` de laboratorio con inventario
+loopback/Ethernet, dumps GETLINK/GETADDR/GETROUTE/GETNEIGH, mutaciones
+NEW/SET de enlace y NEW/DEL de dirección/ruta/vecino, ACK/DONE, multicast de
+enlaces/direcciones/rutas/vecinos y tolerancia a padding final como Linux,
+`NETLINK_GENERIC` mínimo (solo controlador) y un núcleo de cliente DHCP; 203
+tests de host (134 unitarios y 69 de integración).
 
 Este archivo es el índice de la documentación técnica. El contenido de diseño
 vive en `docs/tecnica/`, una página por tema; cada página conserva la

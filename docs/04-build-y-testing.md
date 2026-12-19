@@ -18,8 +18,8 @@ un dispositivo virtio-net legacy.
 
 La última validación en local pasó sin errores:
 
-- `cargo test` del workspace; `kernel-net` aporta 183 tests de host (126
-  unitarios y 57 de integración).
+- `cargo test` del workspace; `kernel-net` aporta 203 tests de host (134
+  unitarios y 69 de integración).
 - Clippy para host y UEFI.
 - `cargo fmt`.
 
@@ -31,5 +31,6 @@ contra `10.0.2.2` funcionan; validación post-instalación superada; `polkit.ser
 `core` mínimo (falta `polkitd`), limitación conocida; el único `errno`
 observado es `enosys` (467), benigno.
 
-`ping` no funciona porque faltan sockets ICMP `SOCK_DGRAM`/`SOCK_RAW`; el DNS
-externo no es verificable en este entorno.
+`ping -c 1 127.0.0.1` y `ping -c 1 10.0.2.2` funcionan con `SOCK_DGRAM`
+(usuario `x` y root) y `SOCK_RAW` (root); el DNS externo no es verificable en
+este entorno.

@@ -37,7 +37,9 @@ use crate::ipv4::{IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, IPV4_MIN_HEADER_LEN, I
 use crate::netdev::NetDevice;
 use crate::udp::{UDP_HEADER_LEN, UdpHeader};
 
+mod icmp;
 mod tcp;
+pub use icmp::{ICMP_RX_QUEUE_BYTES, ICMP_RX_QUEUE_LEN, IcmpKind};
 pub use tcp::{
     TCP_DEFAULT_BACKLOG, TCP_DEFAULT_MSS, TCP_INITIAL_SEQ, TCP_MAX_BACKLOG, TCP_MAX_MSS,
     TCP_RX_QUEUE_BYTES, TCP_WINDOW, TcpAccepted, tcp_checksum,
@@ -54,9 +56,6 @@ pub const UDP_RX_QUEUE_LEN: usize = 16;
 pub const UDP_RX_QUEUE_BYTES: usize = 64 * 1024;
 
 const DEFAULT_TTL: u8 = 64;
-const ICMP_ECHO_REQUEST: u8 = 8;
-const ICMP_ECHO_REPLY: u8 = 0;
-const ICMP_ECHO_HEADER_LEN: usize = 8;
 const ARP_EVENT_CAPACITY: usize = 32;
 const MAX_FRAME_LEN: usize = 65_535 + ETH_HEADER_LEN;
 
@@ -122,6 +121,7 @@ pub struct NetStack<D: NetDevice> {
     udp_sockets: BTreeMap<u16, UdpQueue>,
     tcp_sockets: BTreeMap<u16, TcpConnectionState>,
     tcp_listeners: BTreeMap<u16, TcpListener>,
+    icmp: icmp::IcmpSockets,
     next_ephemeral: u16,
     next_seq: u32,
     ip_id: u16,
@@ -144,6 +144,7 @@ impl<D: NetDevice> NetStack<D> {
             udp_sockets: BTreeMap::new(),
             tcp_sockets: BTreeMap::new(),
             tcp_listeners: BTreeMap::new(),
+            icmp: icmp::IcmpSockets::new(),
             next_ephemeral: EPHEMERAL_PORT_START,
             next_seq: TCP_INITIAL_SEQ,
             ip_id: 1,
@@ -197,6 +198,7 @@ impl<D: NetDevice> NetStack<D> {
             self.handle_frame(&frame[..len]);
             self.rx_buf = frame;
         }
+        self.flush_tcp_window_updates();
         processed
     }
 
@@ -211,7 +213,7 @@ impl<D: NetDevice> NetStack<D> {
         if ip.is_broadcast() {
             return Ok(MacAddr::BROADCAST);
         }
-        if ip == self.config.ip {
+        if ip == self.config.ip || ip.is_loopback() {
             return Ok(self.device.mac());
         }
         if let Some(mac) = self.arp.lookup(ip, self.now) {
@@ -319,7 +321,7 @@ impl<D: NetDevice> NetStack<D> {
         if dst.is_broadcast() || self.is_subnet_broadcast(dst) {
             return Ok(MacAddr::BROADCAST);
         }
-        if dst == self.config.ip {
+        if dst == self.config.ip || dst.is_loopback() {
             return Ok(self.device.mac());
         }
         let next_hop = if self.is_on_link(dst) {
@@ -391,10 +393,17 @@ impl<D: NetDevice> NetStack<D> {
         dst: Ipv4Addr,
         payload: &[u8],
     ) -> KernelResult<()> {
-        let mut header =
-            Ipv4Header::new(protocol, DEFAULT_TTL, self.config.ip, dst, payload.len())?;
+        // Loopback and the interface's own address are delivered locally
+        // without touching the NIC, mirroring Linux's local route over `lo`.
+        let local = dst.is_loopback() || (self.config.ip != Ipv4Addr::ANY && dst == self.config.ip);
+        let src = if dst.is_loopback() {
+            dst
+        } else {
+            self.config.ip
+        };
+        let mut header = Ipv4Header::new(protocol, DEFAULT_TTL, src, dst, payload.len())?;
         let total = usize::from(header.total_len);
-        if total > self.device.mtu() {
+        if !local && total > self.device.mtu() {
             return Err(KernelError::Abi(Errno::EMSGSIZE));
         }
         header.id = self.ip_id;
@@ -403,6 +412,11 @@ impl<D: NetDevice> NetStack<D> {
         let mut packet = vec![0u8; total];
         header.write_to(&mut packet)?;
         packet[IPV4_MIN_HEADER_LEN..].copy_from_slice(payload);
+        if local {
+            let eth_src = self.device.mac();
+            self.handle_ipv4_inner(eth_src, &packet, true);
+            return Ok(());
+        }
         self.transmit(dst_mac, ETHERTYPE_IPV4, &packet)
     }
 
@@ -457,43 +471,35 @@ impl<D: NetDevice> NetStack<D> {
     }
 
     fn handle_ipv4(&mut self, eth_src: MacAddr, payload: &[u8]) {
+        self.handle_ipv4_inner(eth_src, payload, false);
+    }
+
+    fn handle_ipv4_inner(&mut self, eth_src: MacAddr, payload: &[u8], local: bool) {
         if !crate::ipv4::verify_header_checksum(payload) {
             return;
         }
         let Ok((header, body)) = Ipv4Header::parse(payload) else {
             return;
         };
+        let local_dst = local
+            && (header.dst.is_loopback()
+                || (self.config.ip != Ipv4Addr::ANY && header.dst == self.config.ip));
         if header.is_fragment()
             || header.src.is_unspecified()
             || header.src.is_broadcast()
             || header.src.is_multicast()
-            || !self.accepts_dst(header.dst)
+            || (!self.accepts_dst(header.dst) && !local_dst)
         {
             return;
         }
+        let total = usize::from(header.total_len);
+        let packet = &payload[..total];
         match header.protocol {
-            IPPROTO_ICMP => self.handle_icmp(eth_src, header.src, body),
+            IPPROTO_ICMP => self.handle_icmp(eth_src, &header, packet),
             IPPROTO_UDP => self.handle_udp(header.src, header.dst, body),
             IPPROTO_TCP => self.handle_tcp(eth_src, header.src, header.dst, body),
             _ => {}
         }
-    }
-
-    fn handle_icmp(&mut self, eth_src: MacAddr, src: Ipv4Addr, payload: &[u8]) {
-        if payload.len() < ICMP_ECHO_HEADER_LEN
-            || !checksum::verify_checksum(payload)
-            || payload[0] != ICMP_ECHO_REQUEST
-            || payload[1] != 0
-        {
-            return;
-        }
-        let mut reply = payload.to_vec();
-        reply[0] = ICMP_ECHO_REPLY;
-        reply[1] = 0;
-        reply[2..4].fill(0);
-        let csum = checksum::internet_checksum(&reply);
-        reply[2..4].copy_from_slice(&csum.to_be_bytes());
-        let _ = self.send_ipv4(eth_src, IPPROTO_ICMP, src, &reply);
     }
 
     fn handle_udp(&mut self, src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) {

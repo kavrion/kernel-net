@@ -10,6 +10,7 @@
 //!   [`ipv4`], [`udp`], [`tcp`]);
 //! - an ARP cache with expiry, a TCP state machine and a socket descriptor
 //!   table ([`arp`], [`tcp`], [`socket`]);
+//! - ICMP echo headers and ping-socket message helpers ([`icmp`]);
 //! - the netdevice trait, a loopback device and netlink headers ([`netdev`],
 //!   [`loopback`], [`netlink`]);
 //! - a minimal IPv4 stack with ARP, ICMP echo, UDP and active/passive TCP
@@ -33,6 +34,7 @@ pub mod arp;
 pub mod checksum;
 pub mod dhcp;
 pub mod ethernet;
+pub mod icmp;
 pub mod ipv4;
 pub mod loopback;
 pub mod netdev;
@@ -50,6 +52,7 @@ pub use dhcp::{
     DhcpOptions,
 };
 pub use ethernet::{ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader};
+pub use icmp::{ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, ICMP_HEADER_LEN, IcmpHeader};
 pub use ipv4::{IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, Ipv4Header};
 pub use loopback::LoopbackDevice;
 pub use netdev::{NetDevice, NetdevFlags};
@@ -60,7 +63,7 @@ pub use netlink::{
     route_snapshot, set_route_provider,
 };
 pub use socket::{AddressFamily, Socket, SocketAddr, SocketTable, SocketType};
-pub use stack::{NetConfig, NetStack, TcpAccepted};
+pub use stack::{IcmpKind, NetConfig, NetStack, TcpAccepted};
 pub use tcp::{TcpConnection, TcpEvent, TcpHeader, TcpState};
 pub use udp::UdpHeader;
 pub use unix::{UnixAddr, UnixSocketType};
