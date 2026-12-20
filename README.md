@@ -25,7 +25,7 @@ integración).
 | [docs/02-interfaz-publica.md](docs/02-interfaz-publica.md) | API pública por módulo y constantes de la pila. |
 | [docs/03-estado.md](docs/03-estado.md) | Estado de cada protocolo y de la pila. |
 | [docs/04-build-y-testing.md](docs/04-build-y-testing.md) | Comandos de test y smokes de red. |
-| [docs/05-roadmap.md](docs/05-roadmap.md) | Próximos pasos de TCP, DHCP, IPv6 y fuzzing. |
+| [docs/05-roadmap.md](docs/05-roadmap.md) | Próximos pasos de UDP/fragmentos, netlink/FIB, fuzzing y límites de v1. |
 | [docs/06-licencia-y-referencias.md](docs/06-licencia-y-referencias.md) | Documentación relacionada, licencia y workspace. |
 | [docs/README.md](docs/README.md) | Portal de documentación, mapa por tareas y estado. |
 

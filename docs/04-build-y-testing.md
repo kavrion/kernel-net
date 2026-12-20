@@ -19,7 +19,7 @@ un dispositivo virtio-net legacy.
 La última validación en local pasó sin errores:
 
 - `cargo test` del workspace; `kernel-net` aporta 220 tests de host (134
-  unitarios y 69 de integración).
+  unitarios y 86 de integración, incluido `tests/tcp_reliable.rs`).
 - Clippy para host y UEFI.
 - `cargo fmt`.
 

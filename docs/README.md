@@ -63,7 +63,7 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | [`02-interfaz-publica.md`](02-interfaz-publica.md) | API pública por módulo y constantes de la pila. |
 | [`03-estado.md`](03-estado.md) | Estado de cada protocolo y de la pila. |
 | [`04-build-y-testing.md`](04-build-y-testing.md) | Comandos de test y smokes de red. |
-| [`05-roadmap.md`](05-roadmap.md) | Próximos pasos de TCP, DHCP, IPv6 y fuzzing. |
+| [`05-roadmap.md`](05-roadmap.md) | Próximos pasos de UDP/fragmentos, netlink/FIB, fuzzing y límites de v1 (DNS/TLS/HTTP en userland, IPv6 fuera). |
 | [`06-licencia-y-referencias.md`](06-licencia-y-referencias.md) | Documentación relacionada, licencia y workspace. |
 
 ## Mapa orientado a tareas
@@ -75,7 +75,7 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | Parsear una cabecera IPv4 | [`tecnica/02-ethernet-arp-ipv4.md`](tecnica/02-ethernet-arp-ipv4.md) §6 | `../src/ipv4.rs` (`Ipv4Header::parse`, `verify_header_checksum`) | `ipv4::tests` |
 | Detectar o reensamblar fragmentos | [`tecnica/02-ethernet-arp-ipv4.md`](tecnica/02-ethernet-arp-ipv4.md) §6 | `../src/ipv4.rs` (`is_fragment`); la pila descarta fragmentos | `ipv4::tests`, `tests/stack_ipv4.rs` |
 | Implementar o cambiar ARP | [`tecnica/02-ethernet-arp-ipv4.md`](tecnica/02-ethernet-arp-ipv4.md) §5 y [`tecnica/04-stack-dhcp.md`](tecnica/04-stack-dhcp.md) §8.1 | `../src/arp.rs`, `../src/stack.rs` (`arp_resolve`, `send_arp_request`) | `arp::tests`, `tests/stack.rs` |
-| Entender `NetStack` o `poll` | [`tecnica/04-stack-dhcp.md#81-poll-y-arp`](tecnica/04-stack-dhcp.md#81-poll-y-arp) §8 | `../src/stack.rs` (`NetStack`, `NetConfig`, `poll`) | `tests/stack.rs`, `tests/stack_ipv4.rs` |
+| Entender `NetStack` o `poll` | [`tecnica/04-stack-dhcp.md#81-poll-reloj-y-arp`](tecnica/04-stack-dhcp.md#81-poll-reloj-y-arp) §8 | `../src/stack.rs` (`NetStack`, `NetConfig`, `poll`) | `tests/stack.rs`, `tests/stack_ipv4.rs` |
 | Trabajar en TCP (cliente o servidor) | [`tecnica/03-udp-tcp.md`](tecnica/03-udp-tcp.md) §7, [`tecnica/04-stack-dhcp.md`](tecnica/04-stack-dhcp.md) §8.3-§8.4 | `../src/tcp.rs`, `../src/stack/tcp.rs`, `../src/stack/tcp/{segment,server}.rs` | `tcp::tests`, `tests/tcp_stack.rs`, `tests/tcp_stream.rs`, `tests/tcp_server.rs` |
 | Añadir o cambiar UDP | [`tecnica/03-udp-tcp.md`](tecnica/03-udp-tcp.md) §7 y [`tecnica/04-stack-dhcp.md#82-udp`](tecnica/04-stack-dhcp.md#82-udp) §8.2 | `../src/udp.rs`, `../src/stack.rs` (`udp_*`) | `udp::tests`, `tests/stack.rs` |
 | Integrar un `NetDevice` real | `estructura.md` «Un `NetDevice` nuevo» | `../src/netdev.rs` (`NetDevice`); el driver se compone en `kernel` | `netdev::tests`; smokes `net`/`tcp` |
@@ -130,8 +130,9 @@ Contratos que no deben romperse:
   syscalls. `poll` drena el dispositivo sin bloquear y devuelve si procesó
   alguna trama; el llamador decide cuándo repetir y cómo despertar waiters.
 - `NetConfig` es estática (`ip`, `prefix_len`, `gateway`, `dns`). La pila no
-  negocia configuración ni tiene rutas múltiples; el cliente DHCP solo produce
-  el estado/lease, que `kernel` aplicará al arrancar.
+  negocia configuración ni tiene rutas múltiples; el cliente DHCP es lógica
+  pura que produce estado/lease, y `kernel` la aplica en el arranque y en la
+  renovación/rebinding de runtime (`net/dhcp_runtime.rs`).
 - `Socket` es object-safe y usa `&self`; cada implementación sincroniza sus
   colas. `SocketTable` reparte descriptores desde `FIRST_DYNAMIC_FD = 3`,
   capacidad por defecto 1024 y errores `EMFILE`/`EBADF`. La pila no usa esta
@@ -174,12 +175,13 @@ Integración con `kernel`:
   `NetStack<Nic>` (enum que despacha a ambos) con la configuración DHCP o
   estática de QEMU user-mode. virtio-net tiene prioridad; e1000e es el
   fallback cuando no hay virtio.
-- La pila expone `listen`/`accept` no bloqueantes y ventana de recepción
-  dinámica (hueco de cola RX, ACK de actualización al drenar), pero no tiene
-  retransmisión, RTT, temporizadores ni window scaling. `kernel` ya cablea
-  `listen`/`accept`/`accept4` y `Pending::NetAccept`; la deuda de este crate es
-  retransmisión, window scaling y temporizadores. La aplicación de DHCP al
-  arranque y sus temporizadores tampoco están aquí.
+- La pila expone `listen`/`accept` no bloqueantes y TCP fiable con
+  retransmisión/RTO, temporizadores en `poll`, reensamblado OOO, ventana de
+  recepción dinámica (64 KiB/65535), respeto y `window scale` del peer
+  (nuestro campo se anuncia con shift 0), congestión mínima, keepalive,
+  `TIME_WAIT` y fast retransmit. `kernel` cablea `listen`/`accept`/`accept4` y
+  `Pending::NetAccept`; el cliente DHCP con renovación/rebinding y timers vive
+  aquí como lógica pura y su runtime (`net/dhcp_runtime.rs`) está en `kernel`.
 
 Reglas de dependencia:
 
@@ -233,22 +235,26 @@ NetworkManager muestra `lo` y `eth0` como connected (externally); `ip a`,
 
 Límites actuales:
 
-- Una sola interfaz y configuración estática; sin rutas ni configuración
-  dinámica aplicada. El módulo `dhcp` calcula el lease, pero no toca
-  `NetConfig`; `NetConfig::dns` sigue siendo informativo.
+- Una sola interfaz; `set_config` permite aplicar la lease DHCP (arranque y
+  renovación/rebinding de runtime en `kernel`), pero la pila no modela múltiples
+  direcciones simultáneas ni rutas múltiples/FIB mutable. El DNS se publica en
+  `NetConfig` y `/etc/resolv.conf` se escribe al arrancar.
 - IPv4 sin reensamblado de fragmentos: la pila descarta los fragmentos.
-- ICMP responde a echo request y expone sockets ping/raw; los mensajes de error y otros tipos ICMP no se procesan (solo se entregan a `SOCK_RAW`).
+- ICMP responde a echo request y expone sockets ping/raw; los errores type 3/11
+  se entregan a TCP/UDP y otros tipos ICMP solo a `SOCK_RAW`. `ping_group_range`
+  se expone en `/proc/sys/net/ipv4/ping_group_range` desde `kernel`.
 - UDP: sin checksum de salida, sin `connect` en la pila (el peer lo filtra
   `kernel`), cola de 16 datagramas o 64 KiB por socket con descarte del más
   antiguo.
-- TCP: apertura activa y pasiva (`listen`/`accept`) con colas acotadas y
-  ventana de recepción dinámica (hueco libre de la cola RX, máximo 65535, sin
-  window scaling; ACK de actualización al drenar). Sin retransmisión, RTO,
-  temporizadores ni reensamblado fuera de orden; un `send` acepta como mucho
-  un MSS. No hay `TIME_WAIT` temporizado: el handle permanece hasta
-  `tcp_unbind`.
-- DHCP: solo cliente (DISCOVER/OFFER/REQUEST/ACK/NAK), sin renovación,
-  rebinding, relay/agente ni servidor; sin temporizadores ni sockets.
+- TCP: activo y pasivo fiable con retransmisión SYN/datos/FIN, RTT/RTO con
+  backoff y temporizadores en `poll`, OOO, ventana de recepción dinámica
+  (64 KiB/65535), ventana del peer y `window scale` del peer (nuestro campo con
+  shift 0), congestión Reno mínima, cola de envío de 128 KiB, `TIME_WAIT`,
+  keepalive, fast retransmit e ICMP unreachable. Sin SACK selectivo, SYN
+  cookies, PMTU ni más de un MSS por `send`.
+- DHCP: solo cliente (DISCOVER/OFFER/REQUEST/ACK/NAK + renew/rebind con
+  timers T1/T2/expiry y opciones 58/59), sin relay ni servidor; no abre sockets
+  ni toca `NetConfig` (lo hace `kernel`).
 - Sin IPv6, NAT, netfilter, DNS aplicado ni TLS; esas piezas son de userland o
   quedan fuera de v1.
 - netlink implementa `KOBJECT_UEVENT` (cola acotada, grupos 1 kernel y 2 udev,
@@ -275,24 +281,23 @@ Límites actuales:
   acotadas por conexión/dirección (128 mensajes/64 KiB, mensaje máximo 64 KiB)
   y trunca al buffer del receptor sin perder los mensajes siguientes.
 - Límites observados en la validación integrada: `ping -c 1` funciona con
-  `SOCK_DGRAM` (id/comprobación del kernel) y `SOCK_RAW` con `CAP_NET_RAW`;
-  el DNS externo no es verificable en el entorno de pruebas; LUKS y btrfs quedan fuera del MVP; el
-  taint `old-kernel` aparece porque `uname` informa 0.1.0.
+  `SOCK_DGRAM` (id/comprobación del kernel) y `SOCK_RAW` con `CAP_NET_RAW`, y
+  `ping_group_range` está expuesto en procfs; faltan los errores ICMP completos.
+  El DNS externo no es verificable en el entorno de pruebas; LUKS y btrfs quedan
+  fuera del MVP; el taint `old-kernel` aparece porque `uname` informa 0.1.0,
+  junto a las limitaciones conocidas de polkit/ACL de journal.
 
-Deuda y próximos pasos coherentes con F3.3:
+Deuda y próximos pasos:
 
-1. TCP completo: retransmisión con RTO/backoff, temporizadores, ventana
-   dinámica y reensamblado de segmentos fuera de orden.
-2. Mantener/documentar `listen`/`accept` en `kernel` (ya cableados): syscalls,
-   `FdObject::Socket`, wait queues y handles a descriptores.
-3. Checksum UDP de salida y reensamblado de fragmentos IPv4.
-4. Aplicación de DHCP/DNS al arranque, temporizadores de descubrimiento y
-   renovación, e interfaz múltiple con rutas.
-5. netlink: el provider de `ROUTE` y el inventario/hotplug al arranque ya están
-   conectados en `kernel`, con rutas/vecinos, `SOL_NETLINK` booleano,
-   `NETLINK_PKTINFO` y `GENERIC` mínimo; faltan FIB mutable, hotplug dinámico
-   de otros subsistemas, uevent escribible general y fuzzing de los payloads.
-6. Fuzzing de los parsers ARP/IPv4/TCP/DHCP y del demultiplexado de la pila.
+1. Checksum UDP de salida y reensamblado de fragmentos IPv4.
+2. netlink: FIB mutable/rutas multipath, TLVs de ACK extendido, hotplug
+   dinámico de otros subsistemas, uevent escribible general y fuzzing de los
+   payloads.
+3. Fuzzing de los parsers ARP/IPv4/TCP/DHCP y del demultiplexado de la pila.
+4. Ampliaciones TCP opcionales (SACK selectivo, SYN cookies, PMTU y más de un
+   MSS por envío).
+5. Fuera de v1: IPv6, NAT/netfilter, DNS/TLS/HTTP en userland y servidor/relay
+   DHCP.
 
 Pendientes obligatorios del propietario:
 
