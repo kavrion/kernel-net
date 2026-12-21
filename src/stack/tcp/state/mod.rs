@@ -92,6 +92,8 @@ pub(in crate::stack) struct TcpConnectionState {
     keepalive_next_ms: u64,
     keepalive_probes: u32,
     last_activity_ms: u64,
+    /// Monotonic receive-side generation for edge-triggered poll/epoll.
+    pub(super) poll_activity: u64,
     ooo_fin: Option<u32>,
     pub(super) tos: u8,
 }
@@ -129,6 +131,7 @@ impl TcpConnectionState {
             keepalive_next_ms: 0,
             keepalive_probes: 0,
             last_activity_ms: 0,
+            poll_activity: 0,
             ooo_fin: None,
             tos: 0,
         }
@@ -270,10 +273,19 @@ impl TcpConnectionState {
                     if take > 0 {
                         if start == self.rcv_nxt {
                             let accepted = self.rx.push(&data[..take]);
+                            if accepted > 0 {
+                                self.poll_activity = self.poll_activity.wrapping_add(1);
+                            }
                             self.rcv_nxt = self.rcv_nxt.wrapping_add(accepted as u32);
-                            self.rx.merge_into(&mut self.rcv_nxt);
+                            let merged = self.rx.merge_into(&mut self.rcv_nxt);
+                            if merged > 0 {
+                                self.poll_activity = self.poll_activity.wrapping_add(1);
+                            }
                         } else {
                             self.rx.store_ooo(start, &data[..take]);
+                            if take > 0 {
+                                self.poll_activity = self.poll_activity.wrapping_add(1);
+                            }
                         }
                     }
                 }
@@ -305,6 +317,7 @@ impl TcpConnectionState {
             return;
         }
         self.eof = true;
+        self.poll_activity = self.poll_activity.wrapping_add(1);
         self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
         let current = self.state.state();
         let _ = self.state.on_event(TcpEvent::Fin);
@@ -319,6 +332,7 @@ impl TcpConnectionState {
             self.error = Some(error);
         }
         self.eof = true;
+        self.poll_activity = self.poll_activity.wrapping_add(1);
         let _ = self.state.on_event(TcpEvent::Rst);
         self.send_queue.clear();
         self.send_queue_bytes = 0;

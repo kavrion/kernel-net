@@ -96,7 +96,7 @@ fn discover_roundtrip_and_wire_layout() {
     );
 
     let encoded = message.encode().unwrap();
-    assert_eq!(encoded.len(), DHCP_MIN_MESSAGE_LEN + 4);
+    assert_eq!(encoded.len(), 300);
     assert_eq!(
         &encoded[DHCP_HEADER_LEN..DHCP_MIN_MESSAGE_LEN],
         &DHCP_MAGIC_COOKIE

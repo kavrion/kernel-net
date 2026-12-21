@@ -22,6 +22,9 @@ pub const DHCP_CLIENT_PORT: u16 = 68;
 pub const DHCP_HEADER_LEN: usize = 236;
 /// Smallest DHCP message: fixed header, magic cookie and no options.
 pub const DHCP_MIN_MESSAGE_LEN: usize = 240;
+/// BOOTP/DHCP minimum wire size; servers such as dnsmasq discard shorter
+/// datagrams even when the options end earlier.
+pub const DHCP_MIN_PACKET_LEN: usize = 300;
 /// Magic cookie (`99.130.83.99`) that starts the options field.
 pub const DHCP_MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
 
@@ -351,10 +354,13 @@ impl DhcpMessage {
 
     /// Allocate and encode the message.
     pub fn encode(&self) -> KernelResult<Vec<u8>> {
-        let total = DHCP_MIN_MESSAGE_LEN + self.options.wire_len();
+        let needed = DHCP_MIN_MESSAGE_LEN + self.options.wire_len();
+        let total = needed.max(DHCP_MIN_PACKET_LEN);
         let mut buf = vec![0u8; total];
-        let written = self.write_to(&mut buf)?;
-        buf.truncate(written);
+        let written = self.write_to(&mut buf[..needed])?;
+        if written != needed {
+            return Err(KernelError::Corrupted);
+        }
         Ok(buf)
     }
 

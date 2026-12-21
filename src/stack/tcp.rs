@@ -475,6 +475,13 @@ impl<D: NetDevice> NetStack<D> {
             .is_some_and(|connection| connection.rx.is_readable() || connection.eof)
     }
 
+    /// Monotonic receive-side generation for edge-triggered poll/epoll.
+    pub fn tcp_poll_activity(&self, port: u16) -> Option<u64> {
+        self.tcp_sockets
+            .get(&port)
+            .map(|connection| connection.poll_activity)
+    }
+
     /// Whether a segment can be sent right now.
     pub fn tcp_writable(&self, port: u16) -> bool {
         self.tcp_sockets.get(&port).is_some_and(|connection| {
