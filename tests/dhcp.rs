@@ -102,8 +102,13 @@ fn discover_roundtrip_and_wire_layout() {
         &DHCP_MAGIC_COOKIE
     );
     assert_eq!(
-        &encoded[DHCP_MIN_MESSAGE_LEN..],
+        &encoded[DHCP_MIN_MESSAGE_LEN..DHCP_MIN_MESSAGE_LEN + 4],
         &[53, 1, DhcpMessageType::Discover.value(), 255]
+    );
+    assert!(
+        encoded[DHCP_MIN_MESSAGE_LEN + 4..]
+            .iter()
+            .all(|byte| *byte == 0)
     );
     assert_eq!(DhcpMessage::parse(&encoded).unwrap(), message);
 
@@ -396,8 +401,9 @@ fn unknown_message_type_and_short_write_buffer() {
     assert_eq!(parsed.message_type, None);
 
     let message = offer();
-    let needed = message.encode().unwrap().len();
-    let mut too_small = vec![0u8; needed - 1];
+    let encoded = message.encode().unwrap();
+    assert_eq!(encoded.len(), 300);
+    let mut too_small = vec![0u8; DHCP_MIN_MESSAGE_LEN - 1];
     assert_eq!(
         message.write_to(&mut too_small).err(),
         Some(KernelError::InvalidArgument)
