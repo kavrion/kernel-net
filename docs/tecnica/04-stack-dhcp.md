@@ -10,21 +10,35 @@ recepción se dimensiona con `D::mtu() + 14`, acotado entre `ETH_MIN_FRAME_LEN` 
 NetConfig { ip: Ipv4Addr, prefix_len: u8, gateway: Ipv4Addr, dns: Option<Ipv4Addr> }
 ```
 
-## 8.1 Poll y ARP
+## 8.1 Poll, reloj y ARP
 
-- `poll()` incrementa el reloj interno, drena `D::recv` en bucle y procesa cada
-  frame; devuelve `true` si procesó al menos uno. Un error o un buffer corto
-  detiene el drenaje sin bloquear.
+- `poll()` lee el reloj monotónico del kernel en milisegundos (o avanza 1 ms
+  por llamada en tests host sin reloj), drena `D::recv` en bucle y procesa cada
+  frame; devuelve `true` si procesó un frame o si un temporizador (ARP, TCP,
+  `TIME_WAIT`, keepalive) transmitió o cambió estado. `poll_at(now_ms)`,
+  `advance_time_ms(ms)` y `set_time_ms(ms)` permiten reloj manual determinista
+  en tests. Al terminar emite ACKs de actualización de ventana pendientes y
+  ejecuta temporizadores TCP.
 - `handle_frame` descarta frames cuya MAC destino no sea la del dispositivo ni
   broadcast, y despacha por EtherType.
 - `arp_resolve(ip)` rechaza `0.0.0.0` y multicast, devuelve broadcast para
   `255.255.255.255` y su propia MAC para la IP local. Un fallo de caché emite
-  un ARP request broadcast y devuelve `WouldBlock`; el datagrama o SYN que
-  disparó el fallo no se encola, el llamador reintenta tras `poll`.
-- Las respuestas ARP actualizan la caché y se notifican con
-  `take_arp_event`; las peticiones para la IP local se responden.
-- `send_ipv4` valida el MTU (`EMSGSIZE`), asigna `id` incremental, calcula el
-  checksum de cabecera y emite la trama con padding a 60 bytes.
+  un ARP request broadcast y devuelve `WouldBlock`; las peticiones pendientes se
+  reintentan cada 1 s como máximo 5 veces y la caché expira a los 300 s reales.
+  Las respuestas ARP actualizan la caché y se notifican con `take_arp_event`;
+  las peticiones para la IP local se responden. `arp_insert`/`arp_remove`
+  permiten mutaciones rtnetlink de vecinos.
+- `send_ipv4` valida el MTU (`EMSGSIZE`) para tráfico no local, asigna `id`
+  incremental, calcula el checksum de cabecera, aplica el TOS y emite la trama
+  con padding a 60 bytes. Si el destino es `127.0.0.0/8` o la IP propia de la
+  interfaz, el paquete se entrega localmente sin tocar la NIC; `arp_resolve`/
+  `next_hop_mac` tratan esas direcciones como locales y no emiten ARP.
+- `set_config` sustituye la configuración activa (IP/máscara/gateway/DNS) e
+  invalida la caché ARP si cambia la topología; `set_link_up` modela
+  `IFF_UP` y hace que las transmisiones no locales devuelvan `ENETDOWN`.
+  `stats()` expone contadores (`rx_frames`, `tx_frames`, `arp_requests`,
+  `arp_replies`, `icmp_errors`) y `udp_ports()`/`tcp_connections()` sirven de
+  base para un futuro `/proc/net`.
 
 ## 8.2 UDP
 
@@ -44,41 +58,46 @@ NetConfig { ip: Ipv4Addr, prefix_len: u8, gateway: Ipv4Addr, dns: Option<Ipv4Add
 
 - `tcp_alloc`/`tcp_bind`/`tcp_unbind` reservan y liberan puertos con la misma
   tabla que el resto de la pila (mapa separado de UDP).
-- `tcp_connect(dst_ip, dst_port)` resuelve el siguiente salto, reserva puerto,
-  envía `SYN` con una ISN incremental (paso `0x0001_0001`) y ventana fija
-  `TCP_WINDOW = 65535`. Si el ARP falla devuelve `WouldBlock` sin reservar el
-  puerto.
-- `tcp_connect_bound(port, dst, dport)` hace la apertura activa sobre un puerto
-  ya reservado; un socket ya conectado devuelve `EISCONN`.
-- `tcp_send(port, data)` exige `Established`, envía `PSH|ACK` con el checksum
-  correcto y acepta como mucho `min(peer_mss, mtu - 40, TCP_MAX_MSS)` bytes
-  (un MSS por llamada). No hay cola de retransmisión: si el ARP del peer falla,
-  devuelve `WouldBlock` antes de avanzar `snd_nxt`.
-- `tcp_recv` extrae bytes en orden de una cola de 64 KiB; `tcp_eof` indica FIN
-  o RST; `tcp_readable` combina datos y EOF; `tcp_writable` exige
-  `Established`.
-- `tcp_close` envía `FIN|ACK` desde `Established`/`CloseWait`; no hay timers,
-  así que la entrada permanece en `FinWait1`/`LastAck` hasta que el llamador
-  libere el puerto con `tcp_unbind`.
-- En recepción, un `RST` cierra y marca EOF. Los datos en orden se encolan; un
-  segmento solapado se recorta; un segmento futuro o duplicado se reconoce con
-  el `rcv_nxt` actual para pedir retransmisión, pero no se reensambla. El SYN
-  con ACK valida `ack == snd_nxt` y extrae el MSS del peer (536 si no hay
-  opción). Los checksums inválidos se descartan.
-
-Constantes relevantes:
-
-| Constante | Valor | Uso |
-|---|---:|---|
-| `EPHEMERAL_PORT_START`/`END` | 49152/65535 | puertos efímeros UDP/TCP |
-| `UDP_RX_QUEUE_LEN` | 16 | datagramas por socket UDP |
-| `UDP_RX_QUEUE_BYTES` | 64 KiB | bytes por socket UDP |
-| `TCP_RX_QUEUE_BYTES` | 64 KiB | bytes por conexión TCP |
-| `TCP_WINDOW` | 65535 | ventana anunciada fija |
-| `TCP_DEFAULT_MSS` | 536 | MSS sin opción del peer |
-| `TCP_MAX_MSS` | 1460 | tope de payload TCP |
-| `TCP_DEFAULT_BACKLOG` | 8 | backlog de `tcp_listen` |
-| `TCP_MAX_BACKLOG` | 64 | tope de las colas de un listener |
+- `tcp_connect(dst_ip, dst_port)` resuelve el siguiente salto, reserva puerto y
+  envía un `SYN` con ISN incremental (`0x0001_0001`), opciones `MSS` y
+  `WS(0)` (nuestro campo de ventana no se escala) y ventana anunciada máxima
+  `TCP_WINDOW`. El `SYN` queda en la cola de retransmisión; un RTO inicial de
+  1 s con backoff exponencial (mínimo 200 ms, máximo 60 s) lo reenvía hasta 6
+  veces y luego cierra con `ETIMEDOUT`. Un `RST|ACK` válido cierra con
+  `ECONNREFUSED`. `tcp_connect_bound(port, dst, dport)` hace la apertura activa
+  sobre un puerto reservado. Un fallo de ARP devuelve `WouldBlock`.
+- `tcp_send(port, data)` encola hasta el hueco de la cola de envío (128 KiB por
+  defecto o `SO_SNDBUF`) en segmentos de `min(peer_mss, mtu - 40, 1460)` bytes,
+  marca los enviados y los transmite inmediatamente hasta agotar
+  `min(ventana_del_peer, cwnd)`. La ventana del peer se toma del campo
+  `window` de cada ACK y se multiplica por el `window scale` que anunció el
+  peer en su SYN|ACK; el `cwnd` inicial es 4 MSS, crece en slow start/avoidance
+  al confirmar bytes, se divide a la mitad en pérdida (timeout o 3 ACKs
+  duplicados con retransmisión rápida) y cada ACK puede abrir el envío de datos
+  pendientes. Un ACK parcial recorta el segmento. Un ARP sin resolver devuelve
+  `WouldBlock` antes de aceptar datos.
+- Temporizadores y RTO se ejecutan en `poll`: RTT estimado con muestreo de
+  Karn (`srtt`/`rttvar`), backoff exponencial; hasta 8 retransmisiones de datos
+  y 5 de FIN antes de `ETIMEDOUT`. Los datos/ACKs se retransmiten desde la cola
+  de envío sin avanzar `snd_nxt`. Keepalive opcional (`SO_KEEPALIVE`/
+  `TCP_KEEP*`) envía sondas ACK con `seq = snd_una - 1` y cierra por timeout.
+- Recepción: cola ordenada de 64 KiB con hueco anunciado dinámico; los
+  segmentos fuera de orden dentro de la ventana se guardan (reservando hueco) y
+  se reensamblan al llegar el hueco; duplicados/solapados se recortan. El
+  `FIN` se consume en orden (también si llega fuera de orden) y transita la
+  máquina de estados. `tcp_peek` copia sin consumir (`MSG_PEEK`). Al drenar, si
+  la ventana supera la última anunciada se marca un ACK de actualización que
+  `poll` emite. Los segmentos con checksum inválido se descartan.
+- `tcp_recv`/`tcp_readable`/`tcp_eof`/`tcp_writable`/`tcp_state` conservan su
+  firma; `tcp_take_error`/`tcp_error` exponen `SO_ERROR` y `RST`, timeout de
+  retransmisión/keepalive e ICMP unreachable (type 3/11) se mapean a
+  `ECONNREFUSED`/`EHOSTUNREACH`/`ENETUNREACH`/`EMSGSIZE`/`ETIMEDOUT`.
+  `tcp_set_tos`, `tcp_set_send_buffer`, `tcp_set_recv_buffer` y
+  `tcp_set_keepalive` aplican opciones de socket.
+- Cierre activo: `tcp_close` encola `FIN|ACK` tras los datos pendientes y pasa
+  a `FinWait1`/`LastAck`; el `FIN` se retransmite con RTO. `FinWait2 -> TimeWait`
+  al recibir el FIN del peer, con ACK ante FIN duplicado y expiración de
+  `TIME_WAIT` a los 60 s (constante `TCP_TIME_WAIT_MS`).
 
 ## 8.4 TCP servidor (`listen`/`accept`)
 
@@ -87,33 +106,27 @@ Constantes relevantes:
   listener existente devuelven `InvalidArgument`/`EADDRINUSE`. `backlog` se
   recorta a `TCP_MAX_BACKLOG` y acota por separado la cola de `SYN_RECEIVED` y
   la de conexiones completadas.
-- Un `SYN` sin `ACK` crea una entrada pendiente, elige una ISN incremental y
-  responde `SYN|ACK` con ventana fija y opción MSS igual al MSS de recepción
-  (`mtu - 40`, máximo 1460). Un `SYN` retransmitido reenvía el mismo `SYN|ACK`
-  sin duplicar la entrada.
-- El tercer `ACK` debe cumplir `ack == snd_nxt` y `seq == rcv_nxt`. Al
-  completarse, se reserva un handle efímero (sin colisionar con
-  `tcp_sockets` ni con listeners), la conexión se inserta en la tabla con
-  `local_port = puerto de escucha` y se encola para `tcp_accept`.
-- `tcp_accept(port)` devuelve `Option<TcpAccepted>` con `handle`, `remote_ip` y
-  `remote_port`; `None` si no hay handshakes completos y `InvalidArgument` si
-  el puerto no es un listener. Los pendientes a medias no se aceptan.
+- Un `SYN` sin `ACK` crea una entrada `SYN_RECV` con ISN incremental y responde
+  `SYN|ACK` con ventana dinámica, opción `MSS` (`mtu - 40`, máximo 1460) y
+  `WS(0)` solo si el cliente ofreció window scale. Un `SYN` retransmitido
+  reenvía el mismo `SYN|ACK` sin duplicar la entrada; el temporizador de poll
+  retransmite `SYN|ACK` con RTO y descarta pendientes agotados.
+- El tercer `ACK` debe cumplir `ack == snd_nxt` y `seq == rcv_nxt`; al
+  completarse se reserva un handle efímero, se fija la ventana del peer y el
+  `cwnd`, se inserta en la tabla con `local_port = puerto de escucha` y se
+  encola para `tcp_accept`. Los pendientes a medias no se aceptan.
 - Los segmentos posteriores se demultiplexan por `(puerto de escucha, IP
-  remota, puerto remoto)` hacia el handle correspondiente y reutilizan la
-  misma lógica de datos/FIN/RST que el cliente. Los `ACK` de salida usan el
-  puerto de escucha como origen; `tcp_send`, `tcp_recv`, `tcp_close` y las
-  consultas de readiness operan sobre el handle.
+  remota, puerto remoto)` hacia el handle correspondiente y reutilizan toda la
+  lógica de datos/FIN/RST/ACK/retransmisión/OOO del cliente. Un `RST` sobre una
+  conexión hija la cierra, marca EOF/error, la saca de la cola de aceptación y
+  libera el mapeo por 4-tupla para permitir un handshake nuevo desde el mismo
+  cliente; el handle antiguo sigue existiendo hasta `tcp_unbind`.
 - Al llenarse el backlog se rechaza un `SYN` con `RST|ACK`; un segmento
   extraño dirigido al listener recibe `RST` (o `RST|ACK` si no traía `ACK`),
-  mientras que un `RST` suelto se ignora. Un `RST` sobre una conexión hija la
-  cierra, marca EOF, la saca de la cola de aceptación y libera el mapeo por
-  4-tupla para permitir un handshake nuevo desde el mismo cliente; el handle
-  antiguo sigue existiendo hasta `tcp_unbind`.
-- `tcp_unlisten(port)` elimina el listener, sus pendientes y todas sus
-  conexiones hijas. `tcp_unbind(handle)` libera una conexión aceptada (y su
-  entrada en las colas del listener); `tcp_unbind` sobre un puerto de escucha
-  equivale a `tcp_unlisten`. No hay timers, SYN cookies ni `TIME_WAIT`
-  temporizado.
+  mientras que un `RST` suelto se ignora. `tcp_unlisten(port)` elimina el
+  listener, sus pendientes y todas sus conexiones hijas. `tcp_unbind(handle)`
+  libera una conexión aceptada (y su entrada en las colas del listener);
+  `tcp_unbind` sobre un puerto de escucha equivale a `tcp_unlisten`.
 
 ## 8.5 Cliente DHCP
 
@@ -130,12 +143,59 @@ Constantes relevantes:
 - Solo se conserva el primer router y el primer DNS de listas con varias
   direcciones. `DhcpMessage::encode` produce cabecera + cookie + opciones +
   `END`; `write_to` rechaza buffers cortos.
-- `DhcpClient` implementa `Init -> Selecting -> Requesting -> Bound`:
-  `start(xid)` emite DISCOVER, `on_packet` valida `BOOTREPLY`, Ethernet
-  (`htype=1`, `hlen=6`), `xid` y `chaddr`, acepta OFFER (con `yiaddr` y server
-  id) y pasa a `Requesting`; `request()` emite REQUEST con la IP pedida y el
-  server id; ACK crea `DhcpLease` (`ip`, máscara, router, DNS, lease, server
-  id) y pasa a `Bound`; NAK vuelve a `Init`. Paquetes de otra transacción o
-  estado devuelven `Ignored`; un payload malformado devuelve error.
-- Sin renovación/rebinding, sin relay ni servidor DHCP, y sin aplicar la lease
-  a `NetConfig`: eso queda para `kernel` (arranque y timers).
+- `DhcpClient` implementa `Init -> Selecting -> Requesting -> Bound` además de
+  `Renewing` y `Rebinding`: `start(xid)` emite DISCOVER, `on_packet` valida
+  `BOOTREPLY`, Ethernet (`htype=1`, `hlen=6`), `xid` y `chaddr`, acepta OFFER
+  (con `yiaddr` y server id) y pasa a `Requesting`; `request()` emite REQUEST
+  con la IP pedida y el server id; ACK crea `DhcpLease` (`ip`, máscara, router,
+  DNS, lease, server id), guarda T1/T2 opcionales (opciones 58/59) y pasa a
+  `Bound`; NAK vuelve a `Init`. Paquetes de otra transacción o estado devuelven
+  `Ignored`; un payload malformado devuelve error.
+- `renew(xid)` (desde `Bound`) construye un REQUEST unicast con `ciaddr` y
+  `flags=0` sin server-id/IP pedida y pasa a `Renewing`; `rebind(xid)` emite el
+  REQUEST con broadcast desde `Bound`/`Renewing` y pasa a `Rebinding`. Un ACK
+  en `Renewing`/`Rebinding` fusiona la lease (conserva los campos omitidos) y
+  vuelve a `Bound`; un NAK reinicia a `Init`. `timers()` deriva
+  `t1/t2/lease_secs` de las opciones 58/59 o de 50 %/87,5 % del lease.
+- `kernel` instala el cliente ligado en `net::dhcp_runtime`: sondea T1
+  (renovación unicast al server-id), T2 (rebind broadcast), expiry (nuevo
+  DISCOVER) y reintentos cada 2 s; cada ACK nuevo aplica IP/máscara/gateway/DNS
+  a `NetStack` (`set_config`) y al snapshot de arranque. Sin relay ni servidor
+  DHCP; el fichero `/etc/resolv.conf` se sigue escribiendo en el arranque.
+
+## 8.6 Sockets ICMP (ping y raw)
+
+- `icmp_open(kind)` reserva un handle en una tabla `BTreeMap<u32,
+  IcmpSocketState>`; `icmp_close` lo libera. `IcmpKind::Datagram` corresponde a
+  `SOCK_DGRAM` ping y `IcmpKind::Raw` a `SOCK_RAW`.
+- `icmp_bind(handle, ip, id)` acepta `0.0.0.0`, la IP activa o loopback; un
+  segundo bind es `InvalidArgument`. Los ping sockets eligen un id efímero
+  (49152..=65535) si `id == 0`, rechazan ids duplicados con `EADDRINUSE` y
+  devuelven el id elegido; los raw ignoran el puerto y devuelven 0.
+- `icmp_send` para `Datagram` exige al menos 8 bytes, sustituye el id por el
+  del socket y recalcula el checksum (`prepare_ping_message`); para `Raw` envía
+  el payload tal cual. Reutiliza `next_hop_mac`/`send_ipv4` (ARP, MTU,
+  loopback). Un ARP pendiente devuelve `WouldBlock`.
+- `icmp_recv(handle, buf)` devuelve `(origen, copiado, longitud_original)`; los
+  raw reciben la cabecera IPv4 completa y los ping sockets solo el mensaje
+  ICMP. Las colas son acotadas y descartan el mensaje más antiguo al llenarse.
+- En recepción, `handle_icmp` valida checksum, entrega copia a todos los raw
+  cuyo bind coincida, entrega echo reply al ping socket con el mismo id y
+  responde a echo request por `send_ipv4`.
+- Los ICMP de error (destination unreachable type 3 y time exceeded type 11)
+  extraen la cabecera IPv4 citada y los primeros 8 bytes de transporte:
+  `handle_icmp_error` cierra la conexión TCP coincidente con el error mapeado
+  (`ECONNREFUSED`/`EHOSTUNREACH`/`ENETUNREACH`/`EMSGSIZE`) y guarda el error en
+  el socket UDP correspondiente (`udp_take_error`). `stats().icmp_errors`
+  cuenta los errores procesados.
+- `icmp_readable(handle)` expone la presence de mensajes para `poll`.
+
+## 8.7 Diagnóstico y estado
+
+`NetStack` expone `config()`, `set_config()`, `link_up()`/`set_link_up()`,
+`arp_cache()`, `arp_insert()`/`arp_remove()`, `stats()`, `udp_ports()` y
+`tcp_connections()` (estructura `TcpConnectionInfo` con puertos, estado,
+secuencias, ventana del peer, MSS, bytes en cola y retransmisiones). En
+`kernel`, `net::snapshot()` agrega configuración activa, interfaz/MAC/MTU,
+estado de enlace, contadores, vecinos ARP, puertos UDP y conexiones TCP como
+base de un futuro `/proc/net`.

@@ -96,14 +96,19 @@ fn discover_roundtrip_and_wire_layout() {
     );
 
     let encoded = message.encode().unwrap();
-    assert_eq!(encoded.len(), DHCP_MIN_MESSAGE_LEN + 4);
+    assert_eq!(encoded.len(), 300);
     assert_eq!(
         &encoded[DHCP_HEADER_LEN..DHCP_MIN_MESSAGE_LEN],
         &DHCP_MAGIC_COOKIE
     );
     assert_eq!(
-        &encoded[DHCP_MIN_MESSAGE_LEN..],
+        &encoded[DHCP_MIN_MESSAGE_LEN..DHCP_MIN_MESSAGE_LEN + 4],
         &[53, 1, DhcpMessageType::Discover.value(), 255]
+    );
+    assert!(
+        encoded[DHCP_MIN_MESSAGE_LEN + 4..]
+            .iter()
+            .all(|byte| *byte == 0)
     );
     assert_eq!(DhcpMessage::parse(&encoded).unwrap(), message);
 
@@ -138,6 +143,8 @@ fn all_supported_options_roundtrip() {
             router: Some(ROUTER),
             dns: Some(DNS),
             lease_time: Some(3600),
+            t1: None,
+            t2: None,
         },
     };
     let encoded = message.encode().unwrap();
@@ -394,10 +401,132 @@ fn unknown_message_type_and_short_write_buffer() {
     assert_eq!(parsed.message_type, None);
 
     let message = offer();
-    let needed = message.encode().unwrap().len();
-    let mut too_small = vec![0u8; needed - 1];
+    let encoded = message.encode().unwrap();
+    assert_eq!(encoded.len(), 300);
+    let mut too_small = vec![0u8; DHCP_MIN_MESSAGE_LEN - 1];
     assert_eq!(
         message.write_to(&mut too_small).err(),
         Some(KernelError::InvalidArgument)
     );
+}
+
+fn bound_client() -> DhcpClient {
+    let mut client = DhcpClient::new(CLIENT_MAC);
+    client.start(XID).unwrap();
+    client.on_packet(&offer().encode().unwrap()).unwrap();
+    client.request().unwrap();
+    let ack_message = ack(OFFERED);
+    client.on_packet(&ack_message.encode().unwrap()).unwrap();
+    assert_eq!(client.state(), DhcpClientState::Bound);
+    client
+}
+
+#[test]
+fn renew_builds_unicast_request_with_ciaddr_and_updates_lease() {
+    let mut client = bound_client();
+    let payload = client.renew(XID + 1).unwrap();
+    assert_eq!(client.state(), DhcpClientState::Renewing);
+    let parsed = DhcpMessage::parse(&payload).unwrap();
+    assert_eq!(parsed.header.op, DHCP_BOOTREQUEST);
+    assert_eq!(parsed.header.xid, XID + 1);
+    assert_eq!(parsed.header.ciaddr, OFFERED);
+    assert_eq!(parsed.header.flags & DHCP_FLAG_BROADCAST, 0);
+    assert_eq!(parsed.options.message_type, Some(DhcpMessageType::Request));
+    assert_eq!(parsed.options.requested_ip, None);
+    assert_eq!(parsed.options.server_id, None);
+
+    let mut renewed = ack(OFFERED);
+    renewed.header.xid = XID + 1;
+    renewed.header.ciaddr = OFFERED;
+    renewed.header.yiaddr = OFFERED;
+    renewed.options.dns = Some(Ipv4Addr::new(192, 168, 1, 54));
+    renewed.options.lease_time = Some(7200);
+    assert_eq!(
+        client.on_packet(&renewed.encode().unwrap()).unwrap(),
+        DhcpEvent::Ack
+    );
+    assert_eq!(client.state(), DhcpClientState::Bound);
+    let lease = client.lease().unwrap();
+    assert_eq!(lease.ip, OFFERED);
+    assert_eq!(lease.dns, Some(Ipv4Addr::new(192, 168, 1, 54)));
+    assert_eq!(lease.lease_time, Some(7200));
+}
+
+#[test]
+fn rebind_broadcasts_and_accepts_ack_from_another_server() {
+    let mut client = bound_client();
+    client.renew(XID + 2).unwrap();
+    let payload = client.rebind(XID + 3).unwrap();
+    assert_eq!(client.state(), DhcpClientState::Rebinding);
+    let parsed = DhcpMessage::parse(&payload).unwrap();
+    assert_eq!(parsed.header.ciaddr, OFFERED);
+    assert_ne!(parsed.header.flags & DHCP_FLAG_BROADCAST, 0);
+    assert_eq!(parsed.header.xid, XID + 3);
+
+    let other_server = Ipv4Addr::new(192, 168, 1, 2);
+    let mut renewed = ack(OFFERED);
+    renewed.header.xid = XID + 3;
+    renewed.options.server_id = Some(other_server);
+    assert_eq!(
+        client.on_packet(&renewed.encode().unwrap()).unwrap(),
+        DhcpEvent::Ack
+    );
+    assert_eq!(client.state(), DhcpClientState::Bound);
+    assert_eq!(client.lease().unwrap().server_id, Some(other_server));
+}
+
+#[test]
+fn nak_during_renewal_resets_to_init() {
+    let mut client = bound_client();
+    client.renew(XID + 4).unwrap();
+    let mut refused = nak(SERVER);
+    refused.header.xid = XID + 4;
+    assert_eq!(
+        client.on_packet(&refused.encode().unwrap()).unwrap(),
+        DhcpEvent::Nak
+    );
+    assert_eq!(client.state(), DhcpClientState::Init);
+    assert_eq!(client.lease(), None);
+}
+
+#[test]
+fn timers_use_explicit_t1_t2_or_lease_fractions() {
+    let client = bound_client();
+    let timers = client.timers().unwrap();
+    assert_eq!(timers.lease_secs, 7200);
+    assert_eq!(timers.t1_secs, 3600);
+    assert_eq!(timers.t2_secs, 6300);
+
+    let mut explicit = client;
+    let mut renewed = ack(OFFERED);
+    renewed.options.t1 = Some(100);
+    renewed.options.t2 = Some(200);
+    renewed.options.lease_time = Some(400);
+    // Must be in Bound/Requesting state to consume a renewal ACK.
+    explicit.renew(XID + 5).unwrap();
+    renewed.header.xid = XID + 5;
+    assert_eq!(
+        explicit.on_packet(&renewed.encode().unwrap()).unwrap(),
+        DhcpEvent::Ack
+    );
+    let timers = explicit.timers().unwrap();
+    assert_eq!(timers.t1_secs, 100);
+    assert_eq!(timers.t2_secs, 200);
+    assert_eq!(timers.lease_secs, 400);
+}
+
+#[test]
+fn option_58_and_59_roundtrip() {
+    let options = DhcpOptions {
+        t1: Some(30),
+        t2: Some(60),
+        ..DhcpOptions::default()
+    };
+    let message = DhcpMessage {
+        header: reply_header(XID, OFFERED),
+        options,
+    };
+    let parsed = DhcpMessage::parse(&message.encode().unwrap()).unwrap();
+    assert_eq!(parsed.options.t1, Some(30));
+    assert_eq!(parsed.options.t2, Some(60));
 }

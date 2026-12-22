@@ -37,7 +37,10 @@ Integración real:
 - `kernel/src/net.rs` publica una única `NetStack<Nic>` (enum
   `VirtioNet`/`E1000eNet`) con `10.0.2.15/24`, gateway `10.0.2.2` y DNS
   `10.0.2.3`.
-- `kernel/src/net/tcp_socket.rs` añade `UdpSocket`, `TcpSocket` y `NetSocket`:
+- `kernel/src/net/tcp_socket.rs` añade `UdpSocket`, `TcpSocket` y `NetSocket`
+  (más `IcmpSocket` en `kernel/src/net/icmp_socket.rs` para `SOCK_DGRAM`/`SOCK_RAW`
+  con `IPPROTO_ICMP`, comprobación de `ping_group_range`/`CAP_NET_RAW`,
+  auto-bind de id y wake de `Pending::NetRead`):
   puerto efímero automático, peer conectado, `connect` TCP acotado y liberación
   del puerto en `Drop`.
 - Las syscalls 41-53 y 55 (`socket`, `socketpair`, `bind`, `connect`,
@@ -54,7 +57,12 @@ Integración real:
   origen, `Ucred` y derechos opacos `Arc<dyn Any + Send + Sync>` por mensaje
   (`send_with_creds_rights`, `send_to_with_creds_rights`,
   `recv_with_metadata`); los streams adjuntan credenciales y derechos al primer
-  byte y guardan credenciales de propietario/peer para `SO_PEERCRED`.
+  byte, guardan credenciales de propietario/peer para `SO_PEERCRED` y los
+  grupos suplementarios del peer (`set_owner_groups`/`set_peer_identity`/
+  `peer_groups`) para `SO_PEERGROUPS`. El wrapper de `kernel` propaga los
+  grupos actuales en `socket`/`bind`/`connect`/`socketpair` para stream,
+  seqpacket y datagram; `SO_PEERGROUPS` devuelve `ERANGE` si el buffer es
+  corto y `ENOTCONN` si no hay identidad de peer.
   `unix/seqpacket.rs` modela la conexión seqpacket como un canal de mensajes
   acotado por dirección (128 mensajes y 64 KiB, máximo 64 KiB por mensaje):
   cada `send` encola un mensaje entero y cada `recv` consume uno, truncando al

@@ -11,14 +11,15 @@
 //! The datagram (or SYN) that triggered the miss is not buffered; the caller
 //! retries after a later `poll` has processed the reply.
 //!
-//! TCP limits: passive opens queue completed handshakes up to a bounded
-//! backlog, but there is no retransmission, no RTT estimation and no dynamic
-//! window; the advertised window is fixed and out-of-order segments are
-//! acknowledged (which asks the peer to retransmit) but not reassembled.
-//! Sequence numbers are tracked for the happy path and malformed/corrupt
-//! segments are dropped.
+//! TCP: active and passive opens queue completed handshakes up to a bounded
+//! backlog and keep a retransmission queue with RTT/RTO estimation, minimal
+//! Reno-style congestion control, out-of-order reassembly, peer-window
+//! tracking, keepalive and `TIME_WAIT`. The stack clock is real milliseconds
+//! (`poll` reads the kernel monotonic clock; `poll_at`/`advance_time_ms` let
+//! host tests drive timers deterministically). Malformed/corrupt segments are
+//! dropped.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -37,10 +38,13 @@ use crate::ipv4::{IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, IPV4_MIN_HEADER_LEN, I
 use crate::netdev::NetDevice;
 use crate::udp::{UDP_HEADER_LEN, UdpHeader};
 
+mod icmp;
 mod tcp;
+pub use icmp::{ICMP_RX_QUEUE_BYTES, ICMP_RX_QUEUE_LEN, IcmpKind};
 pub use tcp::{
     TCP_DEFAULT_BACKLOG, TCP_DEFAULT_MSS, TCP_INITIAL_SEQ, TCP_MAX_BACKLOG, TCP_MAX_MSS,
-    TCP_RX_QUEUE_BYTES, TCP_WINDOW, TcpAccepted, tcp_checksum,
+    TCP_RX_QUEUE_BYTES, TCP_SEND_BUFFER_BYTES, TCP_TIME_WAIT_MS, TCP_WINDOW, TcpAccepted,
+    TcpConnectionInfo, tcp_checksum,
 };
 use tcp::{TcpConnectionState, TcpListener};
 
@@ -54,11 +58,14 @@ pub const UDP_RX_QUEUE_LEN: usize = 16;
 pub const UDP_RX_QUEUE_BYTES: usize = 64 * 1024;
 
 const DEFAULT_TTL: u8 = 64;
-const ICMP_ECHO_REQUEST: u8 = 8;
-const ICMP_ECHO_REPLY: u8 = 0;
-const ICMP_ECHO_HEADER_LEN: usize = 8;
 const ARP_EVENT_CAPACITY: usize = 32;
 const MAX_FRAME_LEN: usize = 65_535 + ETH_HEADER_LEN;
+/// ARP cache lifetime in milliseconds.
+pub const ARP_CACHE_TTL_MS: u64 = 300_000;
+/// Delay before retransmitting an unanswered ARP request.
+const ARP_RETRY_MS: u64 = 1_000;
+/// Maximum ARP request attempts before giving up on a pending neighbor.
+const ARP_MAX_ATTEMPTS: u8 = 5;
 
 /// Static interface configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +89,8 @@ struct Datagram {
 struct UdpQueue {
     datagrams: VecDeque<Datagram>,
     bytes: usize,
+    tos: u8,
+    error: Option<Errno>,
 }
 
 impl UdpQueue {
@@ -112,20 +121,41 @@ impl UdpQueue {
     }
 }
 
+/// Pending ARP resolution state.
+#[derive(Clone, Copy, Debug)]
+struct PendingArp {
+    last_sent_ms: u64,
+    attempts: u8,
+}
+
+/// Read-only stack counters for future `/proc/net` diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetStats {
+    pub rx_frames: u64,
+    pub tx_frames: u64,
+    pub arp_requests: u64,
+    pub arp_replies: u64,
+    pub icmp_errors: u64,
+}
+
 /// IPv4 stack bound to one device.
 pub struct NetStack<D: NetDevice> {
     device: Arc<D>,
     config: NetConfig,
     arp: ArpCache,
-    pending_arp: BTreeSet<Ipv4Addr>,
+    pending_arp: BTreeMap<Ipv4Addr, PendingArp>,
     arp_events: VecDeque<(Ipv4Addr, MacAddr)>,
     udp_sockets: BTreeMap<u16, UdpQueue>,
     tcp_sockets: BTreeMap<u16, TcpConnectionState>,
     tcp_listeners: BTreeMap<u16, TcpListener>,
+    icmp: icmp::IcmpSockets,
     next_ephemeral: u16,
     next_seq: u32,
     ip_id: u16,
-    now: u64,
+    now_ms: u64,
+    manual_time: bool,
+    link_up: bool,
+    stats: NetStats,
     rx_buf: Vec<u8>,
 }
 
@@ -136,24 +166,119 @@ impl<D: NetDevice> NetStack<D> {
             .saturating_add(ETH_HEADER_LEN)
             .clamp(ETH_MIN_FRAME_LEN, MAX_FRAME_LEN);
         Self {
+            link_up: device.flags().contains(crate::netdev::NetdevFlags::UP),
             device,
             config,
-            arp: ArpCache::new(),
-            pending_arp: BTreeSet::new(),
+            arp: ArpCache::new().with_timeout(ARP_CACHE_TTL_MS),
+            pending_arp: BTreeMap::new(),
             arp_events: VecDeque::new(),
             udp_sockets: BTreeMap::new(),
             tcp_sockets: BTreeMap::new(),
             tcp_listeners: BTreeMap::new(),
+            icmp: icmp::IcmpSockets::new(),
             next_ephemeral: EPHEMERAL_PORT_START,
             next_seq: TCP_INITIAL_SEQ,
             ip_id: 1,
-            now: 0,
+            now_ms: 0,
+            manual_time: false,
+            stats: NetStats::default(),
             rx_buf: vec![0u8; rx_len],
         }
     }
 
     pub fn config(&self) -> &NetConfig {
         &self.config
+    }
+
+    /// Replace the interface configuration (netlink/DHCP updates).
+    ///
+    /// A changed subnet or gateway invalidates cached neighbors; pending ARP
+    /// probes are restarted on demand with the new source address.
+    pub fn set_config(&mut self, config: NetConfig) {
+        let topology_changed = config.ip != self.config.ip
+            || config.prefix_len != self.config.prefix_len
+            || config.gateway != self.config.gateway;
+        self.config = config;
+        if topology_changed {
+            self.arp = ArpCache::new().with_timeout(ARP_CACHE_TTL_MS);
+            self.pending_arp.clear();
+        }
+    }
+
+    /// Whether the administrative link state allows transmission.
+    pub fn link_up(&self) -> bool {
+        self.link_up
+    }
+
+    /// Update the administrative link state (netlink `IFF_UP`).
+    pub fn set_link_up(&mut self, up: bool) {
+        self.link_up = up;
+        if !up {
+            self.pending_arp.clear();
+        }
+    }
+
+    /// Insert or refresh a static ARP mapping (netlink neighbor updates).
+    pub fn arp_insert(&mut self, ip: Ipv4Addr, mac: MacAddr) -> KernelResult<()> {
+        if ip.is_unspecified() || ip.is_multicast() || mac == MacAddr::ZERO {
+            return Err(KernelError::InvalidArgument);
+        }
+        let now = self.now_ms;
+        let result = self.arp.insert(ip, mac, now);
+        self.pending_arp.remove(&ip);
+        result
+    }
+
+    /// Remove an ARP mapping (netlink neighbor delete).
+    pub fn arp_remove(&mut self, ip: Ipv4Addr) -> bool {
+        self.pending_arp.remove(&ip);
+        self.arp.remove(ip)
+    }
+
+    /// Current stack clock in milliseconds.
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    /// Advance the stack clock manually (host tests and deterministic timers).
+    pub fn advance_time_ms(&mut self, delta_ms: u64) {
+        self.manual_time = true;
+        self.now_ms = self.now_ms.saturating_add(delta_ms);
+    }
+
+    /// Set the stack clock manually and enable manual time mode.
+    pub fn set_time_ms(&mut self, now_ms: u64) {
+        self.manual_time = true;
+        self.now_ms = now_ms;
+    }
+
+    /// Counter snapshot for diagnostics.
+    pub fn stats(&self) -> NetStats {
+        self.stats
+    }
+
+    /// Bound UDP ports for diagnostics (`/proc/net/udp` future).
+    pub fn udp_ports(&self) -> Vec<u16> {
+        self.udp_sockets.keys().copied().collect()
+    }
+
+    /// Take and clear an asynchronous UDP socket error (ICMP unreachable).
+    pub fn udp_take_error(&mut self, port: u16) -> Option<Errno> {
+        self.udp_sockets
+            .get_mut(&port)
+            .and_then(|queue| queue.error.take())
+    }
+
+    /// Peek an asynchronous UDP socket error without clearing it.
+    pub fn udp_error(&self, port: u16) -> Option<Errno> {
+        self.udp_sockets.get(&port).and_then(|queue| queue.error)
+    }
+
+    /// Set the IPv4 TOS byte used for UDP datagrams sent from `port`.
+    pub fn udp_set_tos(&mut self, port: u16, tos: u8) {
+        if let Some(queue) = self.udp_sockets.get_mut(&port) {
+            queue.tos = tos;
+        }
     }
 
     pub fn device(&self) -> &Arc<D> {
@@ -167,7 +292,7 @@ impl<D: NetDevice> NetStack<D> {
 
     /// Whether a request for `ip` is waiting for a reply.
     pub fn arp_pending(&self, ip: Ipv4Addr) -> bool {
-        self.pending_arp.contains(&ip)
+        self.pending_arp.contains_key(&ip)
     }
 
     /// Pop one notification produced by a processed ARP reply.
@@ -181,7 +306,31 @@ impl<D: NetDevice> NetStack<D> {
     /// signal to wake processes waiting for network readiness after releasing
     /// the stack lock.
     pub fn poll(&mut self) -> bool {
-        self.now = self.now.wrapping_add(1);
+        self.poll_with_time(None)
+    }
+
+    /// Drain frames and run timers with an explicit millisecond timestamp.
+    ///
+    /// Host tests use this to drive RTO/keepalive/`TIME_WAIT` timers
+    /// deterministically without waiting for wall-clock time.
+    pub fn poll_at(&mut self, now_ms: u64) -> bool {
+        self.manual_time = true;
+        self.poll_with_time(Some(now_ms))
+    }
+
+    fn poll_with_time(&mut self, explicit_now: Option<u64>) -> bool {
+        self.now_ms = match (explicit_now, self.manual_time) {
+            (Some(now), _) => now,
+            (None, true) => self.now_ms,
+            (None, false) => {
+                let system = kernel_core::arch::monotonic_nanos() / 1_000_000;
+                if system > 0 {
+                    system.max(self.now_ms)
+                } else {
+                    self.now_ms.saturating_add(1)
+                }
+            }
+        };
         let mut processed = false;
         loop {
             let mut frame = core::mem::take(&mut self.rx_buf);
@@ -194,10 +343,47 @@ impl<D: NetDevice> NetStack<D> {
                 }
             };
             processed = true;
+            self.stats.rx_frames = self.stats.rx_frames.saturating_add(1);
             self.handle_frame(&frame[..len]);
             self.rx_buf = frame;
         }
-        processed
+        let now = self.now_ms;
+        let arp_activity = self.service_arp_pending(now);
+        self.flush_tcp_window_updates();
+        let timer_activity = self.flush_tcp_timers();
+        processed || arp_activity || timer_activity
+    }
+
+    /// Retransmit pending ARP requests and expire unanswered ones.
+    fn service_arp_pending(&mut self, now_ms: u64) -> bool {
+        let mut activity = false;
+        let mut expired = Vec::new();
+        let mut resend = Vec::new();
+        for (ip, pending) in &self.pending_arp {
+            let elapsed = now_ms.saturating_sub(pending.last_sent_ms);
+            if elapsed < ARP_RETRY_MS {
+                continue;
+            }
+            if pending.attempts >= ARP_MAX_ATTEMPTS {
+                expired.push(*ip);
+            } else {
+                resend.push(*ip);
+            }
+        }
+        for ip in expired {
+            self.pending_arp.remove(&ip);
+            activity = true;
+        }
+        for ip in resend {
+            if self.send_arp_request(ip).is_ok() {
+                if let Some(pending) = self.pending_arp.get_mut(&ip) {
+                    pending.last_sent_ms = now_ms;
+                    pending.attempts = pending.attempts.saturating_add(1);
+                }
+                activity = true;
+            }
+        }
+        activity
     }
 
     /// Resolve `ip`, sending an ARP request on a miss.
@@ -211,14 +397,26 @@ impl<D: NetDevice> NetStack<D> {
         if ip.is_broadcast() {
             return Ok(MacAddr::BROADCAST);
         }
-        if ip == self.config.ip {
+        if ip == self.config.ip || ip.is_loopback() {
             return Ok(self.device.mac());
         }
-        if let Some(mac) = self.arp.lookup(ip, self.now) {
+        if let Some(mac) = self.arp.lookup(ip, self.now_ms) {
             return Ok(mac);
         }
+        let now = self.now_ms;
+        if let Some(pending) = self.pending_arp.get(&ip)
+            && now.saturating_sub(pending.last_sent_ms) < ARP_RETRY_MS
+        {
+            return Err(KernelError::WouldBlock);
+        }
         self.send_arp_request(ip)?;
-        self.pending_arp.insert(ip);
+        self.pending_arp.insert(
+            ip,
+            PendingArp {
+                last_sent_ms: now,
+                attempts: 1,
+            },
+        );
         Err(KernelError::WouldBlock)
     }
 
@@ -277,6 +475,9 @@ impl<D: NetDevice> NetStack<D> {
         if src_port == 0 || dst_port == 0 {
             return Err(KernelError::InvalidArgument);
         }
+        if !self.link_up {
+            return Err(KernelError::Abi(Errno::ENETDOWN));
+        }
         if IPV4_MIN_HEADER_LEN + UDP_HEADER_LEN + data.len() > usize::from(u16::MAX) {
             return Err(KernelError::InvalidArgument);
         }
@@ -285,8 +486,9 @@ impl<D: NetDevice> NetStack<D> {
         header.write_to(&mut datagram)?;
         datagram[UDP_HEADER_LEN..].copy_from_slice(data);
 
+        let tos = self.udp_sockets.get(&src_port).map_or(0, |queue| queue.tos);
         let next_hop = self.next_hop_mac(dst)?;
-        self.send_ipv4(next_hop, IPPROTO_UDP, dst, &datagram)
+        self.send_ipv4_tos(next_hop, IPPROTO_UDP, dst, &datagram, tos)
     }
 
     /// Pop one datagram for `port`, truncated to `buf`.
@@ -319,7 +521,7 @@ impl<D: NetDevice> NetStack<D> {
         if dst.is_broadcast() || self.is_subnet_broadcast(dst) {
             return Ok(MacAddr::BROADCAST);
         }
-        if dst == self.config.ip {
+        if dst == self.config.ip || dst.is_loopback() {
             return Ok(self.device.mac());
         }
         let next_hop = if self.is_on_link(dst) {
@@ -358,7 +560,8 @@ impl<D: NetDevice> NetStack<D> {
         dst == self.config.ip || dst.is_broadcast() || self.is_subnet_broadcast(dst)
     }
 
-    fn send_arp_request(&self, target: Ipv4Addr) -> KernelResult<()> {
+    fn send_arp_request(&mut self, target: Ipv4Addr) -> KernelResult<()> {
+        self.stats.arp_requests = self.stats.arp_requests.saturating_add(1);
         let packet = ArpPacket::new(
             ArpOperation::Request,
             self.device.mac(),
@@ -371,7 +574,8 @@ impl<D: NetDevice> NetStack<D> {
         self.transmit(MacAddr::BROADCAST, ETHERTYPE_ARP, &buf)
     }
 
-    fn send_arp_reply(&self, target_hw: MacAddr, target_ip: Ipv4Addr) -> KernelResult<()> {
+    fn send_arp_reply(&mut self, target_hw: MacAddr, target_ip: Ipv4Addr) -> KernelResult<()> {
+        self.stats.arp_replies = self.stats.arp_replies.saturating_add(1);
         let packet = ArpPacket::new(
             ArpOperation::Reply,
             self.device.mac(),
@@ -391,10 +595,32 @@ impl<D: NetDevice> NetStack<D> {
         dst: Ipv4Addr,
         payload: &[u8],
     ) -> KernelResult<()> {
-        let mut header =
-            Ipv4Header::new(protocol, DEFAULT_TTL, self.config.ip, dst, payload.len())?;
+        self.send_ipv4_tos(dst_mac, protocol, dst, payload, 0)
+    }
+
+    fn send_ipv4_tos(
+        &mut self,
+        dst_mac: MacAddr,
+        protocol: u8,
+        dst: Ipv4Addr,
+        payload: &[u8],
+        tos: u8,
+    ) -> KernelResult<()> {
+        // Loopback and the interface's own address are delivered locally
+        // without touching the NIC, mirroring Linux's local route over `lo`.
+        let local = dst.is_loopback() || (self.config.ip != Ipv4Addr::ANY && dst == self.config.ip);
+        if !local && !self.link_up {
+            return Err(KernelError::Abi(Errno::ENETDOWN));
+        }
+        let src = if dst.is_loopback() {
+            dst
+        } else {
+            self.config.ip
+        };
+        let mut header = Ipv4Header::new(protocol, DEFAULT_TTL, src, dst, payload.len())?;
+        header.tos = tos;
         let total = usize::from(header.total_len);
-        if total > self.device.mtu() {
+        if !local && total > self.device.mtu() {
             return Err(KernelError::Abi(Errno::EMSGSIZE));
         }
         header.id = self.ip_id;
@@ -403,6 +629,11 @@ impl<D: NetDevice> NetStack<D> {
         let mut packet = vec![0u8; total];
         header.write_to(&mut packet)?;
         packet[IPV4_MIN_HEADER_LEN..].copy_from_slice(payload);
+        if local {
+            let eth_src = self.device.mac();
+            self.handle_ipv4_inner(eth_src, &packet, true);
+            return Ok(());
+        }
         self.transmit(dst_mac, ETHERTYPE_IPV4, &packet)
     }
 
@@ -437,7 +668,7 @@ impl<D: NetDevice> NetStack<D> {
         if packet.sender_ip.is_unspecified() || packet.sender_hw == MacAddr::ZERO {
             return;
         }
-        let now = self.now;
+        let now = self.now_ms;
         let _ = self.arp.insert(packet.sender_ip, packet.sender_hw, now);
         match packet.operation {
             ArpOperation::Request => {
@@ -457,43 +688,35 @@ impl<D: NetDevice> NetStack<D> {
     }
 
     fn handle_ipv4(&mut self, eth_src: MacAddr, payload: &[u8]) {
+        self.handle_ipv4_inner(eth_src, payload, false);
+    }
+
+    fn handle_ipv4_inner(&mut self, eth_src: MacAddr, payload: &[u8], local: bool) {
         if !crate::ipv4::verify_header_checksum(payload) {
             return;
         }
         let Ok((header, body)) = Ipv4Header::parse(payload) else {
             return;
         };
+        let local_dst = local
+            && (header.dst.is_loopback()
+                || (self.config.ip != Ipv4Addr::ANY && header.dst == self.config.ip));
         if header.is_fragment()
             || header.src.is_unspecified()
             || header.src.is_broadcast()
             || header.src.is_multicast()
-            || !self.accepts_dst(header.dst)
+            || (!self.accepts_dst(header.dst) && !local_dst)
         {
             return;
         }
+        let total = usize::from(header.total_len);
+        let packet = &payload[..total];
         match header.protocol {
-            IPPROTO_ICMP => self.handle_icmp(eth_src, header.src, body),
+            IPPROTO_ICMP => self.handle_icmp(eth_src, &header, packet),
             IPPROTO_UDP => self.handle_udp(header.src, header.dst, body),
             IPPROTO_TCP => self.handle_tcp(eth_src, header.src, header.dst, body),
             _ => {}
         }
-    }
-
-    fn handle_icmp(&mut self, eth_src: MacAddr, src: Ipv4Addr, payload: &[u8]) {
-        if payload.len() < ICMP_ECHO_HEADER_LEN
-            || !checksum::verify_checksum(payload)
-            || payload[0] != ICMP_ECHO_REQUEST
-            || payload[1] != 0
-        {
-            return;
-        }
-        let mut reply = payload.to_vec();
-        reply[0] = ICMP_ECHO_REPLY;
-        reply[1] = 0;
-        reply[2..4].fill(0);
-        let csum = checksum::internet_checksum(&reply);
-        reply[2..4].copy_from_slice(&csum.to_be_bytes());
-        let _ = self.send_ipv4(eth_src, IPPROTO_ICMP, src, &reply);
     }
 
     fn handle_udp(&mut self, src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) {

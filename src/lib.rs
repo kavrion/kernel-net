@@ -10,11 +10,14 @@
 //!   [`ipv4`], [`udp`], [`tcp`]);
 //! - an ARP cache with expiry, a TCP state machine and a socket descriptor
 //!   table ([`arp`], [`tcp`], [`socket`]);
+//! - ICMP echo headers and ping-socket message helpers ([`icmp`]);
 //! - the netdevice trait, a loopback device and netlink headers ([`netdev`],
 //!   [`loopback`], [`netlink`]);
-//! - a minimal IPv4 stack with ARP, ICMP echo, UDP and active/passive TCP
+//! - an IPv4 stack with ARP, ICMP echo/errors, UDP and reliable active/passive
+//!   TCP (retransmission/RTO, OOO reassembly, windows, keepalive, `TIME_WAIT`)
 //!   over a [`NetDevice`] ([`stack`]);
-//! - a pure DHCP client codec and state machine ([`dhcp`]);
+//! - a pure DHCP client codec and state machine with renewal/rebinding
+//!   timers ([`dhcp`]);
 //! - `AF_UNIX` socket pairs, pathname/abstract names, stream listeners and
 //!   datagram delivery ([`unix`]);
 //! - `AF_NETLINK` socket state for `NETLINK_ROUTE`/`NETLINK_KOBJECT_UEVENT`
@@ -33,6 +36,7 @@ pub mod arp;
 pub mod checksum;
 pub mod dhcp;
 pub mod ethernet;
+pub mod icmp;
 pub mod ipv4;
 pub mod loopback;
 pub mod netdev;
@@ -47,9 +51,10 @@ pub use addr::{Ipv4Addr, MacAddr};
 pub use arp::{ArpCache, ArpOperation, ArpPacket};
 pub use dhcp::{
     DhcpClient, DhcpClientState, DhcpEvent, DhcpHeader, DhcpLease, DhcpMessage, DhcpMessageType,
-    DhcpOptions,
+    DhcpOptions, DhcpTimers,
 };
 pub use ethernet::{ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader};
+pub use icmp::{ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, ICMP_HEADER_LEN, IcmpHeader};
 pub use ipv4::{IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, Ipv4Header};
 pub use loopback::LoopbackDevice;
 pub use netdev::{NetDevice, NetdevFlags};
@@ -60,7 +65,7 @@ pub use netlink::{
     route_snapshot, set_route_provider,
 };
 pub use socket::{AddressFamily, Socket, SocketAddr, SocketTable, SocketType};
-pub use stack::{NetConfig, NetStack, TcpAccepted};
+pub use stack::{IcmpKind, NetConfig, NetStack, NetStats, TcpAccepted, TcpConnectionInfo};
 pub use tcp::{TcpConnection, TcpEvent, TcpHeader, TcpState};
 pub use udp::UdpHeader;
 pub use unix::{UnixAddr, UnixSocketType};

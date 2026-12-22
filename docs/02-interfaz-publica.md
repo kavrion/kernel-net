@@ -16,6 +16,9 @@ Detalle canónico: [`tecnica/01-arquitectura-formatos.md`](tecnica/01-arquitectu
   capacidad.
 - `ipv4`: `Ipv4Header` (`parse`, `write_to`, `compute_checksum`),
   `verify_header_checksum`, protocolos y detección de fragmentos.
+- `icmp`: `IcmpHeader`, `ICMP_ECHO_REQUEST`, `ICMP_ECHO_REPLY`,
+  `ICMP_HEADER_LEN`, `build_echo`, `refresh_checksum` y `prepare_ping_message`
+  (reescritura de id/checksum de ping sockets).
 - `udp`: `UdpHeader` con validación de longitudes.
 - `tcp`: `TcpHeader`, `TcpState`, `TcpEvent` y `TcpConnection`.
 - `dhcp`: `DhcpMessage`, `DhcpHeader`, `DhcpOptions`, `DhcpMessageType`,
@@ -25,8 +28,10 @@ Detalle canónico: [`tecnica/01-arquitectura-formatos.md`](tecnica/01-arquitectu
 - `stack`: `NetStack<D>`, `NetConfig`, `TcpAccepted`,
   `EPHEMERAL_PORT_START`/`END`, `UDP_RX_QUEUE_LEN`, `UDP_RX_QUEUE_BYTES`,
   `TCP_RX_QUEUE_BYTES`, `TCP_WINDOW`, `TCP_DEFAULT_MSS`, `TCP_MAX_MSS`,
-  `TCP_INITIAL_SEQ`, `TCP_DEFAULT_BACKLOG`, `TCP_MAX_BACKLOG` y
-  `tcp_checksum`. `NetStack` expone `poll`, `arp_resolve`, el API `udp_*` y el
+  `TCP_INITIAL_SEQ`, `TCP_DEFAULT_BACKLOG`, `TCP_MAX_BACKLOG`, `IcmpKind`,
+  `ICMP_RX_QUEUE_LEN`, `ICMP_RX_QUEUE_BYTES` y `tcp_checksum`. `NetStack`
+  expone `poll`, `arp_resolve`, el API `icmp_*` (`icmp_open`, `icmp_close`,
+  `icmp_bind`, `icmp_send`, `icmp_recv`, `icmp_readable`), el API `udp_*` y el
   API `tcp_*`: cliente activo (`tcp_connect`), servidor pasivo
   (`tcp_listen`, `tcp_listen_with_backlog`, `tcp_accept`, `tcp_unlisten`) y
   datos/cierre compartidos (`tcp_send`, `tcp_recv`, `tcp_close`).
@@ -45,8 +50,9 @@ Detalle canónico: [`tecnica/01-arquitectura-formatos.md`](tecnica/01-arquitectu
   `nonblock`/`set_nonblock`, `bind`, `connect`/`connect_with_creds`, `listen`,
   `accept`, `send`, `send_to`, `recv`, `recv_from`, `peek`, `shutdown`,
   `local_addr`/`peer_addr`, `is_connected`/`is_listening`,
-  `readable`/`writable`/`hangup`, `set_owner_creds`/`set_peer_creds`/
-  `peer_creds`, las variantes con credenciales `send_with_creds`,
+  `readable`/`writable`/`hangup`, `set_owner_creds`/`set_owner_groups`/
+  `set_peer_creds`/`set_peer_identity`/`peer_creds`/`peer_groups`,
+  `connect_with_creds_and_groups`, las variantes con credenciales `send_with_creds`,
   `send_to_with_creds`, `recv_from_with_creds`, las variantes con derechos
   `send_with_creds_rights`, `send_to_with_creds_rights` y
   `recv_with_metadata` (devuelve `UnixReceived` con origen, `Ucred`, derechos,

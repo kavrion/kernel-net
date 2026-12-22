@@ -11,7 +11,7 @@ use core::cmp;
 use kernel_abi::Errno;
 use kernel_core::{KernelError, KernelResult};
 
-use crate::addr::Ipv4Addr;
+use crate::addr::{Ipv4Addr, MacAddr};
 use crate::ipv4::IPV4_MIN_HEADER_LEN;
 use crate::netdev::NetDevice;
 use crate::tcp::{
@@ -20,17 +20,15 @@ use crate::tcp::{
 };
 
 use super::super::{
-    EPHEMERAL_PORT_END, EPHEMERAL_PORT_START, NetStack, TCP_DEFAULT_MSS, TCP_MAX_MSS, TCP_WINDOW,
+    EPHEMERAL_PORT_END, EPHEMERAL_PORT_START, NetStack, TCP_DEFAULT_MSS, TCP_MAX_MSS,
 };
-use super::TcpConnectionState;
-use super::segment::{build_tcp_segment, build_tcp_segment_with_options, tcp_mss_option};
+use super::segment::{syn_options, tcp_options};
+use super::state::{RetransmitOutcome, TcpConnectionState};
 
 /// Backlog used by [`NetStack::tcp_listen`](super::super::NetStack::tcp_listen).
 pub const TCP_DEFAULT_BACKLOG: usize = 8;
 /// Hard cap for the per-listener pending and accept queues.
 pub const TCP_MAX_BACKLOG: usize = 64;
-
-const TCP_MSS_OPTION_LEN: usize = 4;
 
 /// One connection popped from a listener's accept queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,29 +164,12 @@ impl<D: NetDevice> NetStack<D> {
         Err(KernelError::Abi(Errno::ENOBUFS))
     }
 
-    fn receive_mss(&self) -> u16 {
+    pub(super) fn receive_mss(&self) -> u16 {
         self.device
             .mtu()
             .saturating_sub(IPV4_MIN_HEADER_LEN + TCP_MIN_HEADER_LEN)
             .min(usize::from(TCP_MAX_MSS))
             .max(1) as u16
-    }
-
-    fn build_syn_ack(&self, listener: &TcpListener, connection: &TcpConnectionState) -> Vec<u8> {
-        let mss = self.receive_mss().to_be_bytes();
-        let options = [2, TCP_MSS_OPTION_LEN as u8, mss[0], mss[1]];
-        build_tcp_segment_with_options(
-            self.config.ip,
-            connection.remote.map_or(Ipv4Addr::ANY, |remote| remote.0),
-            listener.port,
-            connection.remote.map_or(0, |remote| remote.1),
-            connection.snd_nxt.wrapping_sub(1),
-            connection.rcv_nxt,
-            TCP_FLAG_SYN | TCP_FLAG_ACK,
-            TCP_WINDOW,
-            &options,
-            &[],
-        )
     }
 
     fn listener_reset(
@@ -200,7 +181,7 @@ impl<D: NetDevice> NetStack<D> {
         payload: &[u8],
     ) -> Vec<u8> {
         if header.has_flag(TCP_FLAG_ACK) {
-            build_tcp_segment(
+            super::segment::build_tcp_segment(
                 self.config.ip,
                 remote_ip,
                 local_port,
@@ -219,7 +200,7 @@ impl<D: NetDevice> NetStack<D> {
             if header.has_flag(TCP_FLAG_FIN) {
                 consumed = consumed.wrapping_add(1);
             }
-            build_tcp_segment(
+            super::segment::build_tcp_segment(
                 self.config.ip,
                 remote_ip,
                 local_port,
@@ -241,60 +222,68 @@ impl<D: NetDevice> NetStack<D> {
         segment: &[u8],
         header: &TcpHeader,
         payload: &[u8],
-    ) -> Option<Vec<u8>> {
+    ) -> Vec<Vec<u8>> {
         let remote_port = header.src_port;
+        let local_ip = self.config.ip;
+        let now = self.now_ms;
 
         if let Some(handle) = listener.child(src, remote_port) {
-            let reply = self.process_connection(handle, src, segment, header, payload);
+            let replies = self.process_connection(handle, src, segment, header, payload);
             let closed = self
                 .tcp_sockets
                 .get(&handle)
                 .is_none_or(|connection| connection.state.state() == TcpState::Closed);
             if closed {
-                // Do not return a dead connection from accept and let a new
-                // SYN from the same 4-tuple start a fresh handshake.
                 listener.remove_child(handle);
             }
-            return reply;
+            return replies;
         }
 
         if let Some(index) = listener.pending_index(src, remote_port) {
             if header.has_flag(TCP_FLAG_RST) {
                 listener.pending.remove(index);
-                return None;
+                return Vec::new();
             }
             if header.has_flag(TCP_FLAG_SYN) && !header.has_flag(TCP_FLAG_ACK) {
-                let connection = &listener.pending[index].connection;
-                return Some(self.build_syn_ack(listener, connection));
+                if let Some(frame) = listener.pending[index]
+                    .connection
+                    .rebuild_syn(local_ip, now)
+                {
+                    return alloc::vec![frame];
+                }
+                return Vec::new();
             }
             if header.has_flag(TCP_FLAG_ACK) && !header.has_flag(TCP_FLAG_SYN) {
                 let connection = &listener.pending[index].connection;
                 if header.ack != connection.snd_nxt || header.seq != connection.rcv_nxt {
-                    return None;
+                    return Vec::new();
                 }
                 if listener.accept.len() >= listener.backlog {
                     listener.pending.remove(index);
-                    return Some(self.listener_reset(
+                    return alloc::vec![self.listener_reset(
                         listener.port,
                         src,
                         remote_port,
                         header,
                         payload,
-                    ));
+                    )];
                 }
                 let Ok(handle) = self.allocate_handle() else {
                     listener.pending.remove(index);
-                    return Some(self.listener_reset(
+                    return alloc::vec![self.listener_reset(
                         listener.port,
                         src,
                         remote_port,
                         header,
                         payload,
-                    ));
+                    )];
                 };
                 let mut pending = listener.pending.remove(index);
+                pending
+                    .connection
+                    .complete_handshake(header.ack, header.window, now);
                 if pending.connection.state.on_event(TcpEvent::Ack).is_err() {
-                    return None;
+                    return Vec::new();
                 }
                 let remote = (pending.remote_ip, pending.remote_port);
                 self.tcp_sockets.insert(handle, pending.connection);
@@ -303,38 +292,108 @@ impl<D: NetDevice> NetStack<D> {
                 if !payload.is_empty() || header.has_flag(TCP_FLAG_FIN) {
                     return self.process_connection(handle, src, segment, header, payload);
                 }
-                return None;
+                return Vec::new();
             }
-            return Some(self.listener_reset(listener.port, src, remote_port, header, payload));
+            return alloc::vec![self.listener_reset(
+                listener.port,
+                src,
+                remote_port,
+                header,
+                payload,
+            )];
         }
 
         if header.has_flag(TCP_FLAG_RST) {
-            return None;
+            return Vec::new();
         }
         if header.has_flag(TCP_FLAG_SYN) && !header.has_flag(TCP_FLAG_ACK) {
             if !listener.has_room_for_syn() {
-                return Some(self.listener_reset(listener.port, src, remote_port, header, payload));
+                return alloc::vec![self.listener_reset(
+                    listener.port,
+                    src,
+                    remote_port,
+                    header,
+                    payload,
+                )];
             }
+            let options = tcp_options(segment, header);
+            let peer_mss = options.mss.unwrap_or(TCP_DEFAULT_MSS);
+            let peer_scale = options.window_scale.unwrap_or(0);
+            let server_scale = options.window_scale.map(|_| 0u8);
             let iss = self.allocate_iss();
             let mut connection = TcpConnectionState::new(listener.port);
-            connection.remote = Some((src, remote_port));
-            connection.snd_nxt = iss.wrapping_add(1);
-            connection.rcv_nxt = header.seq.wrapping_add(1);
-            connection.peer_mss = tcp_mss_option(segment, header).unwrap_or(TCP_DEFAULT_MSS);
-            connection.eof = false;
-            if connection.state.on_event(TcpEvent::PassiveOpen).is_err()
-                || connection.state.on_event(TcpEvent::Syn).is_err()
-            {
-                return None;
-            }
-            let reply = self.build_syn_ack(listener, &connection);
+            connection.prepare_passive(
+                (src, remote_port),
+                iss,
+                header.seq,
+                peer_mss,
+                peer_scale,
+                header.window,
+                syn_options(self.receive_mss(), server_scale),
+                self.receive_mss(),
+                now,
+            );
+            let Some(frame) = connection.build_initial_syn(local_ip, now) else {
+                return Vec::new();
+            };
             listener.pending.push(PendingOpen {
                 remote_ip: src,
                 remote_port,
                 connection,
             });
-            return Some(reply);
+            return alloc::vec![frame];
         }
-        Some(self.listener_reset(listener.port, src, remote_port, header, payload))
+        alloc::vec![self.listener_reset(listener.port, src, remote_port, header, payload,)]
+    }
+
+    /// Retransmit pending `SYN|ACK` handshakes and drop timed-out opens.
+    ///
+    /// Called from `NetStack::poll` with a real millisecond timestamp.
+    pub(super) fn service_listener_timers(&mut self, now_ms: u64) -> bool {
+        let ports: Vec<u16> = self.tcp_listeners.keys().copied().collect();
+        let mut activity = false;
+        for port in ports {
+            let Some(mut listener) = self.tcp_listeners.remove(&port) else {
+                continue;
+            };
+            let mut outbound: Vec<(MacAddr, Ipv4Addr, Vec<u8>)> = Vec::new();
+            let mut kept = Vec::with_capacity(listener.pending.len());
+            for mut pending in listener.pending.drain(..) {
+                let remote = pending.remote_ip;
+                let mut remove = false;
+                if pending.connection.retransmission_due(now_ms) {
+                    match self.next_hop_mac(remote) {
+                        Ok(mac) => {
+                            match pending.connection.retransmit_if_due(self.config.ip, now_ms) {
+                                RetransmitOutcome::Retransmit(frame) => {
+                                    outbound.push((mac, remote, frame));
+                                    activity = true;
+                                }
+                                RetransmitOutcome::TimedOut => {
+                                    remove = true;
+                                    activity = true;
+                                }
+                                RetransmitOutcome::None => {}
+                            }
+                        }
+                        Err(_) => {
+                            if pending.connection.retransmission_expired(now_ms) {
+                                remove = true;
+                                activity = true;
+                            }
+                        }
+                    }
+                }
+                if !remove {
+                    kept.push(pending);
+                }
+            }
+            listener.pending = kept;
+            self.tcp_listeners.insert(port, listener);
+            for (mac, remote, frame) in outbound {
+                let _ = self.send_ipv4(mac, crate::ipv4::IPPROTO_TCP, remote, &frame);
+            }
+        }
+        activity
     }
 }

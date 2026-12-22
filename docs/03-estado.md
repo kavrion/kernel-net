@@ -7,23 +7,32 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
 - Checksum RFC 1071: implementado con vector conocido.
 - Caché ARP: inserción, refresco, expiración y desalojo del más antiguo.
 - IPv4: cabecera, checksum y detección de fragmentos; sin reensamblado.
-- ICMP: echo reply a peticiones echo; sin mensajes de error ni otros tipos.
+- ICMP: echo reply a peticiones echo, sockets `SOCK_DGRAM` (ping con id y
+  checksum del kernel) y `SOCK_RAW` (cabecera IP incluida, sin reescribir el
+  payload), entrega de echo reply por id, loopback local para `127.0.0.0/8` y
+  la IP propia, y errores type 3/11 entregados a TCP/UDP; otros tipos solo se
+  entregan a `SOCK_RAW`. `ping_group_range` se expone en
+  `/proc/sys/net/ipv4/ping_group_range`.
 - UDP: cabecera, cola de 16 datagramas y 64 KiB por socket, puerto efímero o
   enlazado y validación de checksum con pseudo-cabecera en recepción. El envío
   deja el checksum a cero (permitido en IPv4).
-- TCP: cliente activo y servidor pasivo. El listener admite `SYN`, responde
-  `SYN|ACK` con opción MSS, mantiene una cola de pendientes y una cola de
-  aceptación acotadas por `backlog`, y `tcp_accept` devuelve un handle efímero
-  con `(remote_ip, remote_port)`. Los handles no colisionan con puertos
-  cliente ni listeners y comparten el puerto de escucha en la cabecera. Hay
-  datos, FIN/RST y checksum con pseudo-cabecera, pero no retransmisión,
-  estimación de RTT, ventana dinámica ni reensamblado de segmentos fuera de
-  orden; un segmento fuera de orden se reconoce para pedir retransmisión.
-- DHCP: códec de cabecera fija (236 bytes + magic cookie), opciones y
-  máquina de estados `Init -> Selecting -> Requesting -> Bound` con DISCOVER,
-  OFFER, REQUEST, ACK y NAK. Sin sockets, temporizadores, renovación ni
-  rebinding; la aplicación de la lease al arranque es responsabilidad de
-  `kernel`.
+- TCP: cliente activo y servidor pasivo fiables. El listener admite `SYN`,
+  responde `SYN|ACK` con opción MSS y window scale si el cliente la ofreció,
+  mantiene colas de pendientes/aceptadas acotadas por `backlog` y
+  `tcp_accept` devuelve un handle efímero con `(remote_ip, remote_port)`. La
+  conexión cubre handshake, datos, FIN/RST, `TIME_WAIT` (60 s), keepalive,
+  retransmisión con RTT/RTO y backoff, temporizadores en `poll`, reensamblado
+  OOO, ventana de recepción dinámica (64 KiB, tope 65535), respeto de la
+  ventana del peer y `window scale` del peer (nuestro campo con shift 0),
+  congestión Reno mínima, fast retransmit e ICMP unreachable; la cola de envío
+  puede crecer con `SO_SNDBUF`. Sin SACK selectivo, SYN cookies, PMTU ni más de
+  un MSS por envío.
+- DHCP: códec de cabecera fija (236 bytes + magic cookie), opciones 58/59,
+  máquina de estados `Init -> Selecting -> Requesting -> Bound`/`Renewing`/
+  `Rebinding` con DISCOVER, OFFER, REQUEST, ACK, NAK, `renew(xid)`,
+  `rebind(xid)` y timers T1/T2/expiry. Sin sockets ni relay/servidor; el
+  cliente es lógica pura y `kernel` aplica la lease al arranque y en
+  renovación/rebinding de runtime (`net/dhcp_runtime.rs`).
 - `NetStack`: pipeline de recepción y transmisión sobre un `NetDevice`, con
   caché ARP propia, notificaciones de ARP y contadores de puerto.
 - Sockets: `SocketTable` sigue siendo una tabla independiente; la pila no la
@@ -31,7 +40,8 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
   (`kernel::net::{UdpSocket,TcpSocket,NetSocket}`).
 - Netdevice: trait y flags; `LoopbackDevice` como implementación local. El
   driver real `virtio-net` vive en `kernel`.
-- Loopback: cola en memoria funcional; no inyecta en IPv4/ICMP.
+- Loopback: cola en memoria funcional y entrega local para `127.0.0.0/8` y la
+  IP propia (ICMP/UDP/TCP).
 - `unix`: sockets `AF_UNIX` stream, datagram y seqpacket en `kernel-net` con
   registro global `Weak` de pathname y abstract, canales/colas acotadas
   (64 KiB por stream, 128 datagramas/64 KiB por socket, 128 mensajes/64 KiB por
@@ -85,29 +95,35 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
   `ENOENT` al buscar familias y `EOPNOTSUPP` a peticiones no soportadas (no
   expone familias). No hay tabla FIB mutable en `kernel-net` ni ACK extendido
   con TLVs.
-- 183 tests de host: 126 unitarios por módulo (51 en netlink: 28 en
+- 220 tests de host: 134 unitarios por módulo (51 en netlink: 28 en
   `netlink/tests.rs`, 2 en `socket_tests.rs`, 2 en `generic_tests.rs` y 19 en
   `netlink/route/`; 20 en `unix.rs`, 9 en `unix/seqpacket.rs`, 2 en
-  `unix/addr_tests.rs`) y 57 de integración en `tests/` (`stack.rs`,
-  `stack_ipv4.rs`, `tcp_stack.rs`, `tcp_server.rs`, `dhcp.rs`).
+  `unix/addr_tests.rs`, 4 en `unix/groups_tests.rs`, 4 en `icmp.rs`) y 86 de
+  integración en `tests/` (`stack.rs`, `stack_icmp.rs`, `stack_ipv4.rs`,
+  `tcp_stack.rs`, `tcp_stream.rs`, `tcp_server.rs`, `tcp_reliable.rs`,
+  `dhcp.rs`).
 
 ## Validación vigente
 
 - Host: `cargo test` del workspace, clippy para host y UEFI, y `cargo fmt`
   pasan sin errores.
-- QEMU/OVMF: arranque final en ~41 s; NetworkManager muestra `lo` y `eth0`
+- QEMU/OVMF: arranque final en ~28 s de pared (250ms kernel + 24.897s userspace); NetworkManager muestra `lo` y `eth0`
   como connected (externally); `ip a`, `ip route` y las pruebas HTTP/TCP contra
-  `10.0.2.2` funcionan; 0 unidades systemd fallidas y el único `errno`
+  `10.0.2.2` funcionan; validación post-instalación superada; `polkit.service` falla en el perfil
+  `core` mínimo (falta `polkitd`), limitación conocida; el único `errno`
   observado es `enosys` (467), benigno.
 
 ## Limitaciones observadas y pendientes obligatorios
 
-- `ping` falla porque faltan sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` en el
-  kernel; este crate solo responde echo reply dentro de `NetStack`.
+- `ping -c 1` funciona mediante `SOCK_DGRAM` (id/checksum del kernel) y
+  `SOCK_RAW` con `CAP_NET_RAW`; `ping_group_range` se expone en
+  `/proc/sys/net/ipv4/ping_group_range`. Faltan los errores ICMP completos
+  (type 3/11 llegan a TCP/UDP y el resto de tipos solo a `SOCK_RAW`).
 - El DNS externo no se puede verificar en el entorno de pruebas actual.
 - LUKS y btrfs quedan fuera del MVP.
-- El taint `old-kernel` aparece porque `uname` informa 0.1.0.
-- Pendientes obligatorios del propietario:
-  1. Identidad del kernel Kavrion sin romper la ABI Linux.
-  2. Reducir el tiempo de arranque.
-  3. Garantizar la instalación completa de `xinstall`.
+- La identidad ya es Kavrion (`uname` `0.1.0-kavrion`); systemd mantiene el aviso/taint `old-kernel` por el número 0.1.0 (menor que 5.14), benigno; polkit y las ACL de journal tienen limitaciones conocidas.
+- Pendientes obligatorios del propietario (cerrados el 2026-12-17):
+  identidad Kavrion, arranque ~28 s de pared e instalación completa de
+  `xinstall` con validación post-instalación, confirmada en la ISO online final
+  del 2026-12-20. La ISO live aún usa el kernel de compatibilidad Arch
+  enmascarado con `quiet` (Kavrion no tiene ISO9660, SquashFS ni loop devices).
