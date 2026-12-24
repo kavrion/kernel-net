@@ -17,7 +17,7 @@
 //! rights, byte count and datagram truncation. Streams expose a bounded byte
 //! channel and attach rights and sender credentials to the first byte of the
 //! first segment consumed by a read; later segments carrying rights are
-//! deferred so their metadata is not lost. `SO_PASSCRED` gating and hidden descriptor duplication/install
+//! deferred so their metadata is not lost. `SO_PASSCRED` gating and shared descriptor install
 //! live in the `kernel` wrapper; `SO_PEERCRED` reads the owner/peer `Ucred`
 //! tracked here (zero when unknown).
 
@@ -85,7 +85,7 @@ pub enum UnixSocketType {
 /// Opaque per-message ancillary handles carried by the `AF_UNIX` queues.
 ///
 /// The kernel layer stores an `Arc` to a payload whose `Drop` releases any
-/// hidden descriptor duplicates; this crate only moves the handle with the
+/// shared descriptor references; this crate only moves the handle with the
 /// data so dropped/truncated messages never leak it.
 pub type UnixRights = Arc<dyn Any + Send + Sync>;
 
@@ -201,6 +201,33 @@ fn unregister(addr: &UnixAddr) {
 pub fn remove_registered_path(path: &str) {
     let mut registry = REGISTRY.lock();
     registry.remove(&UnixAddr::Path(String::from(path)));
+}
+
+/// Move a bound pathname socket's registry entry when its VFS inode is
+/// renamed (for example Qt's `QLocalServer` binds a temporary node and
+/// renames it into place).
+pub fn rename_registered_path(old_path: &str, new_path: &str) {
+    let old = UnixAddr::Path(String::from(old_path));
+    let new = UnixAddr::Path(String::from(new_path));
+    if old == new {
+        return;
+    }
+    let mut registry = REGISTRY.lock();
+    let Some(weak) = registry.remove(&old) else {
+        return;
+    };
+    // The destination inode is replaced if it was a live socket; its name is
+    // no longer reachable, so drop any stale entry under the new path.
+    registry.remove(&new);
+    if let Some(inner) = weak.upgrade() {
+        {
+            let mut state = inner.state.lock();
+            if matches!(state.local, Some(UnixAddr::Path(_))) {
+                state.local = Some(new.clone());
+            }
+        }
+        registry.insert(new, weak);
+    }
 }
 
 struct Inner {
@@ -1578,5 +1605,25 @@ mod tests {
         assert_eq!(received.len, 2);
         assert_eq!(&rest[..2], b"bc");
         assert_eq!(received.creds, second);
+    }
+}
+
+#[cfg(test)]
+mod rename_registry_tests {
+    use super::*;
+
+    #[test]
+    fn rename_registered_path_moves_lookup_to_new_name() {
+        let old = UnixAddr::Path(String::from("/tmp/qtest-old.sock"));
+        let new = UnixAddr::Path(String::from("/tmp/qtest-new.sock"));
+        let server = UnixSocket::new(UnixSocketType::Stream);
+        server.bind(old.clone()).unwrap();
+        server.listen(4).unwrap();
+        rename_registered_path("/tmp/qtest-old.sock", "/tmp/qtest-new.sock");
+        assert!(lookup(&old).is_none());
+        let client = UnixSocket::new(UnixSocketType::Stream);
+        client.connect(&new).unwrap();
+        assert!(server.accept().unwrap().is_some());
+        assert_eq!(server.local_addr(), Some(new));
     }
 }

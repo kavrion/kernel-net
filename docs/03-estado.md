@@ -43,7 +43,7 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
 - Loopback: cola en memoria funcional y entrega local para `127.0.0.0/8` y la
   IP propia (ICMP/UDP/TCP).
 - `unix`: sockets `AF_UNIX` stream, datagram y seqpacket en `kernel-net` con
-  registro global `Weak` de pathname y abstract, canales/colas acotadas
+  registro global `Weak` de pathname y abstract (con `remove_registered_path` y `rename_registered_path` sincronizados con el VFS), canales/colas acotadas
   (64 KiB por stream, 128 datagramas/64 KiB por socket, 128 mensajes/64 KiB por
   dirección y conexión seqpacket con 64 KiB de mensaje máximo),
   `listen`/`accept` para stream y seqpacket, `send_to` con origen enlazado,
@@ -51,7 +51,7 @@ Detalle canónico: [`tecnica/06-tests-limites-seguridad.md`](tecnica/06-tests-li
   de `sun_path` suministrados (Linux),
   metadatos `Ucred` por datagrama o mensaje seqpacket y
   `Arc<dyn Any + Send + Sync>` opacos para `SCM_RIGHTS` (un `Drop` en el
-  kernel libera los duplicados ocultos). Los streams adjuntan derechos y
+  kernel libera las referencias compartidas). Los streams adjuntan derechos y
   credenciales del emisor al primer byte y difieren el siguiente segmento con
   derechos; seqpacket conserva límites de mensaje y trunca al buffer del
   receptor; también guardan credenciales de propietario/peer para

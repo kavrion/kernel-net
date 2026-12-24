@@ -71,7 +71,7 @@ Integración real:
   produce EOF o `EPIPE` tras drenar la cola. El módulo expone además
   `UnixSocket::new`/`pair`, `kind`, `nonblock`/`set_nonblock`,
   `is_connected`/`is_listening`, `peek` y `remove_registered_path` para retirar
-  del registro un pathname desenlazado. El kernel duplica/instala los fds,
+  del registro un pathname desenlazado; `rename_registered_path` mueve la entrada al renombrar el nodo VFS (Qt `QLocalServer`). El kernel comparte referencias de los fds,
   cierra los no entregados y despierta a los waiters al escribir y cuando una
   lectura drena capacidad de stream o seqpacket (fuera de la ruta de
   finalización).
